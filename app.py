@@ -35,6 +35,7 @@ CORS(
         r"/api/*": {
             "origins": [
                 "https://falk-frontend.vercel.app",
+                "https://ai.wayjs.com",
                 r"^https://falk-frontend-[a-zA-Z0-9-]+\.vercel\.app$",
                 "http://localhost:3000",
                 "http://127.0.0.1:3000",
