@@ -2384,6 +2384,7 @@ def redeem_promo_code_route():
 # ---------------------------------------------------------------------------
 # B2B MULTI-TENANCY (HR / FÖRSÄKRING — STRIKT K-ANONYMITET >= 5)
 # ---------------------------------------------------------------------------
+_B2B_SURVEY_ANON_STATS: Dict[str, Dict[str, Any]] = {}
 _B2B_JOIN_ATTEMPTS: dict[str, list[float]] = {}
 _B2B_ADMIN_ROLES = ("hr_admin", "insurer_admin", "org_admin", "admin")
 _B2B_VALID_ROLES = ("member", "hr_admin", "insurer_admin", "org_admin", "hr_viewer")
@@ -2920,7 +2921,7 @@ def b2b_org_safety_survey_dispatch():
             "Hur upplever du öppenhet, respekt och stöd när arbetsbelastningen ökar?",
         ]
 
-    raw_due = str(data.get("remind_at") or "").strip() or None
+    raw_due = str(data.get("deadline_at") or data.get("due_at") or data.get("remind_at") or "").strip() or None
     frequency = str(data.get("frequency") or "once").strip() or "once"
     target_member_ids = data.get("member_ids")
     target_set = set(str(x).strip() for x in target_member_ids if str(x).strip()) if isinstance(target_member_ids, list) else None
@@ -2945,8 +2946,9 @@ def b2b_org_safety_survey_dispatch():
             seen_uids.add(uid)
             recipient_uids.append(uid)
 
-        q_preview = " | ".join(clean_questions[:3])
-        reminder_text = f"[Trygghetsenkät: {title}] {q_preview}"[:450]
+        q_preview = " | ".join(clean_questions[:5])
+        deadline_tag = f" {{{{deadline:{raw_due[:64]}}}}}" if raw_due else ""
+        reminder_text = f"[Trygghetsenkät: {title}] {q_preview}{deadline_tag}"[:450]
         dispatched_count = 0
         for r_uid in recipient_uids:
             payload: Dict[str, Any] = {
@@ -2967,13 +2969,21 @@ def b2b_org_safety_survey_dispatch():
                 }).execute()
             dispatched_count += 1
 
+        _B2B_SURVEY_ANON_STATS[f"{org_id}:{title}"] = {
+            "dispatched_count": dispatched_count,
+            "respondent_uids": set(),
+        }
         return jsonify({
             "status": "success",
             "dispatched_count": dispatched_count,
+            "recipient_count": dispatched_count,
+            "response_count": 0,
+            "deadline_at": raw_due,
             "safety_survey": {
                 "title": title,
                 "questions": clean_questions,
                 "org_id": org_id,
+                "deadline_at": raw_due,
             },
         }), 201
     except Exception as e:
@@ -3014,6 +3024,22 @@ def b2b_survey_response():
         }), 400
 
     try:
+        stat_key = f"{survey_type}:{survey_title}"
+        matched_key = None
+        for k in list(_B2B_SURVEY_ANON_STATS.keys()):
+            if k == stat_key or k.endswith(f":{survey_title}"):
+                matched_key = k
+                break
+        if matched_key is None:
+            _B2B_SURVEY_ANON_STATS[stat_key] = {
+                "dispatched_count": 0,
+                "respondent_uids": set(),
+            }
+            matched_key = stat_key
+        _B2B_SURVEY_ANON_STATS[matched_key]["respondent_uids"].add(auth_uid)
+        anon_responded_count = len(_B2B_SURVEY_ANON_STATS[matched_key]["respondent_uids"])
+        anon_recipient_count = _B2B_SURVEY_ANON_STATS[matched_key]["dispatched_count"]
+
         if supabase and reminder_id:
             try:
                 supabase.table("user_reminders").update({"is_active": False}).eq("id", reminder_id).eq("user_id", auth_uid).execute()
@@ -3027,6 +3053,8 @@ def b2b_survey_response():
                 "title": survey_title,
                 "type": survey_type,
                 "answered_count": len(clean_answers),
+                "anonymous_respondents_count": anon_responded_count,
+                "anonymous_recipients_count": anon_recipient_count,
             },
         }), 200
     except Exception as e:
