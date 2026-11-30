@@ -286,11 +286,49 @@ def aggregate_b2b_compass_data(
     }
 
 
+WORKPLACE_SIGNAL_TO_COMPASS: Dict[str, str] = {
+    "workload_balance": "b2b_sustainable_energy",
+    "stress_recovery": "b2b_sustainable_energy",
+    "role_clarity": "b2b_self_leadership",
+    "autonomy_mandate": "b2b_self_leadership",
+    "psychological_safety": "b2b_team_trust",
+    "team_trust": "b2b_team_trust",
+    "direction_alignment": "b2b_direction_culture",
+    "culture_cohesion": "b2b_direction_culture",
+}
+
+
+def _lowest_compass_from_workplace_signals(
+    workplace_signals: Optional[Dict[str, float]],
+) -> Optional[str]:
+    if not isinstance(workplace_signals, dict) or not workplace_signals:
+        return None
+    compass_totals: Dict[str, float] = {}
+    compass_counts: Dict[str, int] = {}
+    for raw_key, raw_val in workplace_signals.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_val, (int, float)):
+            continue
+        comp_key = WORKPLACE_SIGNAL_TO_COMPASS.get(raw_key.strip().lower())
+        if not comp_key:
+            continue
+        compass_totals[comp_key] = compass_totals.get(comp_key, 0.0) + float(raw_val)
+        compass_counts[comp_key] = compass_counts.get(comp_key, 0) + 1
+    if not compass_totals:
+        return None
+    compass_means = {
+        k: compass_totals[k] / compass_counts[k]
+        for k in compass_totals
+        if compass_counts.get(k, 0) > 0
+    }
+    return min(compass_means, key=compass_means.get) if compass_means else None
+
+
 def recommend_b2b_exercises(
     level: str = "individ",
     compass_scores: Optional[Dict[str, float]] = None,
     topic_hint: Optional[str] = None,
     limit: int = 2,
+    workplace_signals: Optional[Dict[str, float]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Väljer ut mest relevanta B2B-övningar utifrån nivå (individ/ledning/foretag),
@@ -315,6 +353,8 @@ def recommend_b2b_exercises(
         }
         if valid_scores:
             target_compass = min(valid_scores, key=valid_scores.get)
+    if not target_compass:
+        target_compass = _lowest_compass_from_workplace_signals(workplace_signals)
 
     hint_norm = topic_hint.strip().lower() if topic_hint else ""
 
@@ -403,11 +443,22 @@ def build_b2b_prompt_layer(
                     + ", ".join(f"{k}={v}" for k, v in compass_scores.items())
                 )
 
+    safe_workplace_signals: Optional[Dict[str, float]] = None
+    raw_signals = b2b_context.get("workplace_signals")
+    if isinstance(raw_signals, dict):
+        if level == "individ" or not agg.get("k_suppressed"):
+            safe_workplace_signals = {
+                k: float(v)
+                for k, v in raw_signals.items()
+                if isinstance(k, str) and isinstance(v, (int, float))
+            }
+
     recommended = recommend_b2b_exercises(
         level=level,
         compass_scores=compass_scores,
         topic_hint=topic_hint or None,
         limit=2,
+        workplace_signals=safe_workplace_signals,
     )
 
     compass_by_key = {c["key"]: c["title"] for c in B2B_COMPASSES}
