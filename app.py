@@ -2981,6 +2981,59 @@ def b2b_org_safety_survey_dispatch():
         return jsonify({"status": "error", "message": "Kunde inte skicka ut trygghetsenkäten."}), 500
 
 
+@app.route("/api/b2b/survey-response", methods=["POST", "OPTIONS"])
+def b2b_survey_response():
+    if request.method == "OPTIONS":
+        return "", 200
+    auth_uid, _, _ = _resolve_auth_user()
+    if not auth_uid:
+        return jsonify({"status": "error", "code": "AUTH_REQUIRED", "message": "Inloggning krävs."}), 401
+    if not _verify_adult_and_terms(auth_uid):
+        return jsonify({
+            "status": "error",
+            "code": "AGE_AND_TERMS_REQUIRED",
+            "message": "Bekräftelse av 18+ och godkända villkor krävs.",
+        }), 403
+
+    data = request.get_json(silent=True) or {}
+    reminder_id = str(data.get("reminder_id") or "").strip()[:120] or None
+    survey_title = " ".join(str(data.get("survey_title") or "Enkät").split()).strip()[:140]
+    survey_type = " ".join(str(data.get("survey_type") or "Enkät").split()).strip()[:80]
+    raw_answers = data.get("answers")
+    clean_answers: List[str] = []
+    if isinstance(raw_answers, list):
+        for ans in raw_answers[:12]:
+            ca = " ".join(str(ans or "").split()).strip()[:1000]
+            if ca:
+                clean_answers.append(ca)
+
+    if not clean_answers:
+        return jsonify({
+            "status": "error",
+            "message": "Fyll i minst ett svar innan du skickar in enkäten.",
+        }), 400
+
+    try:
+        if supabase and reminder_id:
+            try:
+                supabase.table("user_reminders").update({"is_active": False}).eq("id", reminder_id).eq("user_id", auth_uid).execute()
+            except Exception as rem_err:
+                logging.warning(f"Kunde inte uppdatera påminnelse {reminder_id} för {auth_uid}: {rem_err}")
+
+        return jsonify({
+            "status": "success",
+            "message": "Dina enkätsvar har tagits emot.",
+            "survey": {
+                "title": survey_title,
+                "type": survey_type,
+                "answered_count": len(clean_answers),
+            },
+        }), 200
+    except Exception as e:
+        logging.error(f"Fel vid mottagning av enkätsvar för {auth_uid}: {e}")
+        return jsonify({"status": "error", "message": "Kunde inte spara enkätsvaren."}), 500
+
+
 
 
 @app.route("/api/b2b/org/one-on-one-dispatch", methods=["POST", "OPTIONS"])
