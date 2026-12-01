@@ -1896,19 +1896,57 @@ def handle_feedback():
 
     auth_uid, _, _ = _resolve_auth_user()
     data = request.get_json(silent=True) or {}
-    rating = data.get("rating")
+    raw_rating = str(data.get("rating") or "").strip().lower()
+    raw_sentiment = str(data.get("sentiment") or "").strip().lower()
+    if raw_rating in ("up", "positive", "positiv"):
+        rating = "up"
+    elif raw_rating in ("down", "negative", "negativ", "förbättring", "forbattring"):
+        rating = "down"
+    elif raw_sentiment in ("positive", "positiv"):
+        rating = "up"
+    elif raw_sentiment in ("negative", "negativ"):
+        rating = "down"
+    else:
+        rating = raw_rating or None
+
     msg_id = data.get("message_id")
-    text = str(data.get("feedback_text", "")).strip()
+    session_id = data.get("session_id")
+    excerpt = str(data.get("message_excerpt") or data.get("message_content") or "").strip()[:300]
+    text = str(data.get("comment") if data.get("comment") is not None else data.get("feedback_text", "")).strip()
+
+    uuid_re = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    valid_msg_id = str(msg_id).strip() if isinstance(msg_id, str) and uuid_re.match(msg_id.strip()) else None
 
     if supabase:
+        mf_payload: Dict[str, Any] = {
+            "rating": rating,
+            "feedback_text": text or None,
+        }
+        if auth_uid:
+            mf_payload["user_id"] = auth_uid
+        if valid_msg_id:
+            mf_payload["message_id"] = valid_msg_id
+
+        try:
+            supabase.table("message_feedback").insert(mf_payload).execute()
+        except Exception as e_mf:
+            logging.warning(f"Första insert till message_feedback misslyckades, provar utan message_id: {e_mf}")
+            fallback_payload = {k: v for k, v in mf_payload.items() if k != "message_id"}
+            try:
+                supabase.table("message_feedback").insert(fallback_payload).execute()
+            except Exception as e_mf2:
+                logging.error(f"Kunde inte spara feedback i message_feedback: {e_mf2}")
+
         try:
             supabase.table("falk_system_logs").insert({
                 "event_type": "user_feedback",
                 "user_id": auth_uid,
                 "details": {
                     "message_id": msg_id,
+                    "session_id": session_id,
                     "rating": rating,
                     "feedback_text": text,
+                    "message_excerpt": excerpt,
                 },
             }).execute()
         except Exception as e:
