@@ -3025,18 +3025,31 @@ def b2b_survey_response():
         }), 400
 
     try:
-        stat_key = f"{survey_type}:{survey_title}"
-        matched_key = None
-        for k in list(_B2B_SURVEY_ANON_STATS.keys()):
-            if k == stat_key or k.endswith(f":{survey_title}"):
-                matched_key = k
-                break
+        resolved_org_id = "unscoped"
+        if supabase:
+            try:
+                mem_res = (
+                    supabase.table("organization_members")
+                    .select("org_id")
+                    .eq("user_id", auth_uid)
+                    .eq("status", "active")
+                    .limit(1)
+                    .execute()
+                )
+                rows = getattr(mem_res, "data", None) or []
+                if rows and rows[0].get("org_id"):
+                    resolved_org_id = str(rows[0]["org_id"]).strip()
+            except Exception as org_err:
+                logging.warning(f"Kunde inte slå upp aktiv org_id för {auth_uid}: {org_err}")
+
+        exact_org_key = f"{resolved_org_id}:{survey_title}"
+        matched_key = exact_org_key if exact_org_key in _B2B_SURVEY_ANON_STATS else None
         if matched_key is None:
-            _B2B_SURVEY_ANON_STATS[stat_key] = {
+            _B2B_SURVEY_ANON_STATS[exact_org_key] = {
                 "dispatched_count": 0,
                 "respondent_uids": set(),
             }
-            matched_key = stat_key
+            matched_key = exact_org_key
         _B2B_SURVEY_ANON_STATS[matched_key]["respondent_uids"].add(auth_uid)
         anon_responded_count = len(_B2B_SURVEY_ANON_STATS[matched_key]["respondent_uids"])
         anon_recipient_count = _B2B_SURVEY_ANON_STATS[matched_key]["dispatched_count"]
