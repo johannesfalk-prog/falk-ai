@@ -2825,7 +2825,70 @@ def api_wayjs_leadership():
 
     recommendations = _build_wayjs_action_recommendations(stats_payload)
     a3 = stats_payload.get("a3_trends_and_feedback") or {}
-    recent_text_feedback = a3.get("recent_text_feedback") or []
+    raw_feedback = a3.get("recent_text_feedback") or []
+    recent_text_feedback = []
+
+    msg_ids = [
+        str(item.get("message_id")).strip()
+        for item in raw_feedback
+        if isinstance(item, dict) and item.get("message_id")
+    ]
+    excerpts_by_msg_id: Dict[str, str] = {}
+    opt_out_msg_ids: set[str] = set()
+
+    if msg_ids:
+        try:
+            logs_res = (
+                supabase.table("falk_system_logs")
+                .select("details,created_at")
+                .eq("event_type", "user_feedback")
+                .order("created_at", desc=True)
+                .limit(200)
+                .execute()
+            )
+            for row in logs_res.data or []:
+                details = row.get("details") if isinstance(row, dict) else {}
+                if not isinstance(details, dict):
+                    continue
+                mid = str(details.get("message_id") or "").strip()
+                if not mid or mid not in msg_ids:
+                    continue
+                if details.get("include_context") is False:
+                    opt_out_msg_ids.add(mid)
+                elif mid not in excerpts_by_msg_id:
+                    exc = str(details.get("message_excerpt") or "").strip()
+                    if exc:
+                        excerpts_by_msg_id[mid] = exc
+        except Exception as e:
+            logging.warning(f"Kunde inte läsa feedback-kontext från falk_system_logs: {e}")
+
+        missing_ids = [mid for mid in msg_ids if mid not in excerpts_by_msg_id and mid not in opt_out_msg_ids]
+        if missing_ids:
+            try:
+                msgs_res = (
+                    supabase.table("messages")
+                    .select("id,content")
+                    .in_("id", missing_ids[:50])
+                    .execute()
+                )
+                for mrow in msgs_res.data or []:
+                    if isinstance(mrow, dict) and mrow.get("id"):
+                        mid = str(mrow["id"]).strip()
+                        mcont = str(mrow.get("content") or "").strip()
+                        if mcont and mid not in excerpts_by_msg_id:
+                            excerpts_by_msg_id[mid] = mcont[:500]
+            except Exception as e:
+                logging.warning(f"Kunde inte slå upp meddelandetext i messages: {e}")
+
+    for item in raw_feedback:
+        if not isinstance(item, dict):
+            continue
+        enriched = dict(item)
+        mid = str(enriched.get("message_id") or "").strip()
+        if not enriched.get("message_excerpt") and mid and mid not in opt_out_msg_ids:
+            if mid in excerpts_by_msg_id:
+                enriched["message_excerpt"] = excerpts_by_msg_id[mid]
+        recent_text_feedback.append(enriched)
 
     return jsonify({
         "status": "success",
