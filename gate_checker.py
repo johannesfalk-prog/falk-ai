@@ -219,12 +219,30 @@ def validate_response_against_gates(
             "ska passed sättas till false och svaret skrivas om med högst 2 frågor."
         )
 
+    raw_stripped = (proposed_response or "").strip()
+    filtered_response, filter_flags = _enforce_falk_filter(
+        proposed_response, max_questions=effective_max_q
+    )
+
+    if (
+        not is_guest
+        and not stressed_or_crisis
+        and not hits
+        and not filter_flags
+        and filtered_response == raw_stripped
+    ):
+        _record_gate_telemetry("deterministic_clean_pass")
+        return True, filtered_response, {
+            "skipped": "deterministic_clean_pass",
+            "max_questions_enforced": effective_max_q,
+            "violated_gates": [],
+            "forbidden_hits": [],
+        }
+
     if not _api_key or _api_key == "dummy-key-for-init":
-        filtered_response, filter_flags = _enforce_falk_filter(
-            proposed_response, max_questions=effective_max_q
-        )
         violated = (["GATE 5"] if hits else []) + filter_flags
         passed = (len(hits) == 0) and (len(filter_flags) == 0)
+        _record_gate_telemetry("no_openai_key")
         return passed, filtered_response, {
             "skipped": "no_openai_key",
             "max_questions_enforced": effective_max_q,
@@ -281,3 +299,27 @@ def validate_response_against_gates(
             "forbidden_hits": hits,
             "violated_gates": violated,
         }
+
+import threading
+
+_GATE_TELEMETRY_LOCK = threading.Lock()
+_GATE_TELEMETRY = {
+    "deterministic_clean_pass": 0,
+    "no_openai_key": 0,
+    "llm_gate": 0,
+}
+
+
+def _record_gate_telemetry(skipped_reason: Optional[str]) -> None:
+    key = (
+        "deterministic_clean_pass"
+        if skipped_reason == "deterministic_clean_pass"
+        else ("no_openai_key" if skipped_reason == "no_openai_key" else "llm_gate")
+    )
+    with _GATE_TELEMETRY_LOCK:
+        _GATE_TELEMETRY[key] = _GATE_TELEMETRY.get(key, 0) + 1
+
+
+def get_gate_telemetry() -> Dict[str, int]:
+    with _GATE_TELEMETRY_LOCK:
+        return dict(_GATE_TELEMETRY)

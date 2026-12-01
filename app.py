@@ -571,6 +571,99 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
     return ordered_memories, compass_summary
 
 
+def _build_active_compass_goal_loop(uid: str, focus_sliders: Dict[str, int]):
+    """Bygger läsbaserad uppföljningskontext mellan fokusreglage, aktiva mål, kalibrering och kapitel."""
+    if not supabase or not uid:
+        return [], None
+
+    loop_items: List[str] = []
+    derived_compass: Optional[str] = None
+
+    active_focus = [
+        f"{k}={v}%"
+        for k, v in (focus_sliders or {}).items()
+        if isinstance(v, (int, float)) and v > 0
+    ]
+    focus_note = f"Aktiva fokusreglage: {', '.join(active_focus[:3])}" if active_focus else ""
+
+    goal_titles: List[str] = []
+    for tbl in ("user_goals", "falk_goals"):
+        try:
+            gres = supabase.table(tbl).select("*").eq("user_id", uid).limit(6).execute()
+            for g in (gres.data or []):
+                status_val = str(g.get("status") or "active").strip().lower()
+                try:
+                    prog_val = int(g.get("progress") or 0)
+                except (ValueError, TypeError):
+                    prog_val = 0
+                if status_val in ("completed", "done", "archived") or prog_val >= 100:
+                    continue
+                title = str(g.get("title") or g.get("content") or "").strip()
+                area = str(g.get("area") or "").strip()
+                if title:
+                    goal_titles.append(title)
+                    area_part = f" [{area}]" if area else ""
+                    loop_items.append(f"[Effektloop Mål{area_part}] {title} ({prog_val}% klarmarkerat)")
+                if len(goal_titles) >= 2:
+                    break
+            if goal_titles:
+                break
+        except Exception as e:
+            logging.warning(f"Kunde inte läsa {tbl} för effektloop ({uid}): {e}")
+
+    latest_chapter_title = ""
+    try:
+        jres = (
+            supabase.table("falk_compass_journal")
+            .select("chapter_number, chapter_title, summary")
+            .eq("user_id", uid)
+            .order("chapter_number", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if jres.data:
+            ch = jres.data[0]
+            latest_chapter_title = str(ch.get("chapter_title") or "").strip()
+            ch_num = ch.get("chapter_number")
+            ch_sum = str(ch.get("summary") or "").strip()
+            if latest_chapter_title or ch_sum:
+                loop_items.append(
+                    f"[Effektloop Kapitel {ch_num or ''}] {latest_chapter_title}: {ch_sum[:180]}".strip()
+                )
+    except Exception as e:
+        logging.warning(f"Kunde inte läsa falk_compass_journal för effektloop ({uid}): {e}")
+
+    try:
+        sres = (
+            supabase.table("compass_scores")
+            .select("*")
+            .eq("user_id", uid)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if sres.data:
+            row = sres.data[0]
+            scores_obj = row.get("scores")
+            if isinstance(scores_obj, dict) and scores_obj:
+                pairs = [f"{k}: {v}" for k, v in list(scores_obj.items())[:5]]
+                derived_compass = "Senaste kalibrering (" + ", ".join(pairs) + ")."
+            elif row.get("overall_index") is not None:
+                derived_compass = (
+                    f"Senaste kompassindex: {row.get('overall_index')}/100 "
+                    f"(Riktning: {row.get('riktning')}, Balans: {row.get('balans')}, "
+                    f"Handling: {row.get('handling')}, Reflektion: {row.get('reflektion')})."
+                )
+    except Exception as e:
+        logging.warning(f"Kunde inte läsa compass_scores för effektloop ({uid}): {e}")
+
+    if focus_note and (goal_titles or latest_chapter_title):
+        anchor_txt = ", ".join(x for x in (goal_titles[:1] + ([latest_chapter_title] if latest_chapter_title else [])) if x)
+        loop_items.append(f"[Effektloop Fokus & Uppföljning] {focus_note} kopplat till aktivt spår: {anchor_txt}.")
+
+    return loop_items[:4], derived_compass
+
+
 
 # ---------------------------------------------------------------------------
 # HEALTH & SYSTEM
@@ -684,6 +777,16 @@ def handle_chat():
                 memories.append(rag_block.strip())
         except Exception as e:
             logging.warning(f"Hybrid RAG-hämtning hoppades över: {e}")
+        try:
+            _pre_b2b_level = str((data.get("b2b_context") or {}).get("level") or "").strip().lower() if isinstance(data.get("b2b_context"), dict) else ""
+            if _pre_b2b_level not in ("ledning", "foretag"):
+                _loop_items, _derived_compass = _build_active_compass_goal_loop(auth_uid, focus_sliders)
+                if _loop_items:
+                    memories.extend(_loop_items)
+                if not compass_summary and _derived_compass:
+                    compass_summary = _derived_compass
+        except Exception as e:
+            logging.warning(f"Effektloop-koppling hoppades över: {e}")
 
     sanitized_b2b_context = None
     raw_b2b = data.get("b2b_context")
@@ -2386,6 +2489,77 @@ def redeem_promo_code_route():
 # B2B MULTI-TENANCY (HR / FÖRSÄKRING — STRIKT K-ANONYMITET >= 5)
 # ---------------------------------------------------------------------------
 _B2B_SURVEY_ANON_STATS: Dict[str, Dict[str, Any]] = {}
+_B2B_SURVEY_STATS_TABLE = (os.getenv("B2B_SURVEY_STATS_TABLE") or "b2b_survey_stats").strip()
+
+
+def _persist_b2b_survey_dispatch_stat(org_key: str, dispatched_count: int) -> None:
+    entry = _B2B_SURVEY_ANON_STATS.setdefault(
+        org_key,
+        {"dispatched_count": 0, "respondent_uids": set()},
+    )
+    entry["dispatched_count"] = int(dispatched_count or 0)
+    if not supabase or not _B2B_SURVEY_STATS_TABLE:
+        return
+    try:
+        supabase.table(_B2B_SURVEY_STATS_TABLE).upsert(
+            {
+                "survey_key": org_key,
+                "dispatched_count": int(dispatched_count or 0),
+            },
+            on_conflict="survey_key",
+        ).execute()
+    except Exception as e:
+        logging.debug(f"B2B enkätstatistik upsert hoppades över (fallback till minne): {e}")
+
+
+def _record_b2b_survey_response_stat(org_key: str, respondent_uid: str):
+    entry = _B2B_SURVEY_ANON_STATS.setdefault(
+        org_key,
+        {"dispatched_count": 0, "respondent_uids": set()},
+    )
+    if not isinstance(entry.get("respondent_uids"), set):
+        entry["respondent_uids"] = set(entry.get("respondent_uids") or [])
+    entry["respondent_uids"].add(respondent_uid)
+
+    responded_count = len(entry["respondent_uids"])
+    recipient_count = int(entry.get("dispatched_count") or 0)
+
+    if supabase and _B2B_SURVEY_STATS_TABLE:
+        try:
+            existing = (
+                supabase.table(_B2B_SURVEY_STATS_TABLE)
+                .select("dispatched_count, respondent_count")
+                .eq("survey_key", org_key)
+                .limit(1)
+                .execute()
+            )
+            rows = getattr(existing, "data", None) or []
+            if rows:
+                db_disp = int(rows[0].get("dispatched_count") or 0)
+                db_resp = int(rows[0].get("respondent_count") or 0)
+                if db_disp > recipient_count:
+                    recipient_count = db_disp
+                    entry["dispatched_count"] = db_disp
+                new_resp = max(db_resp, responded_count)
+                responded_count = new_resp
+                supabase.table(_B2B_SURVEY_STATS_TABLE).update(
+                    {
+                        "dispatched_count": recipient_count,
+                        "respondent_count": responded_count,
+                    }
+                ).eq("survey_key", org_key).execute()
+            else:
+                supabase.table(_B2B_SURVEY_STATS_TABLE).insert(
+                    {
+                        "survey_key": org_key,
+                        "dispatched_count": recipient_count,
+                        "respondent_count": responded_count,
+                    }
+                ).execute()
+        except Exception as e:
+            logging.debug(f"B2B enkätstatistik persistering hoppades över (fallback till minne): {e}")
+
+    return responded_count, recipient_count
 _B2B_JOIN_ATTEMPTS: dict[str, list[float]] = {}
 _B2B_ADMIN_ROLES = ("hr_admin", "insurer_admin", "org_admin", "admin")
 _B2B_VALID_ROLES = ("member", "hr_admin", "insurer_admin", "org_admin", "hr_viewer")
@@ -2970,10 +3144,7 @@ def b2b_org_safety_survey_dispatch():
                 }).execute()
             dispatched_count += 1
 
-        _B2B_SURVEY_ANON_STATS[f"{org_id}:{title}"] = {
-            "dispatched_count": dispatched_count,
-            "respondent_uids": set(),
-        }
+        _persist_b2b_survey_dispatch_stat(f"{org_id}:{title}", dispatched_count)
         return jsonify({
             "status": "success",
             "dispatched_count": dispatched_count,
@@ -3043,16 +3214,9 @@ def b2b_survey_response():
                 logging.warning(f"Kunde inte slå upp aktiv org_id för {auth_uid}: {org_err}")
 
         exact_org_key = f"{resolved_org_id}:{survey_title}"
-        matched_key = exact_org_key if exact_org_key in _B2B_SURVEY_ANON_STATS else None
-        if matched_key is None:
-            _B2B_SURVEY_ANON_STATS[exact_org_key] = {
-                "dispatched_count": 0,
-                "respondent_uids": set(),
-            }
-            matched_key = exact_org_key
-        _B2B_SURVEY_ANON_STATS[matched_key]["respondent_uids"].add(auth_uid)
-        anon_responded_count = len(_B2B_SURVEY_ANON_STATS[matched_key]["respondent_uids"])
-        anon_recipient_count = _B2B_SURVEY_ANON_STATS[matched_key]["dispatched_count"]
+        anon_responded_count, anon_recipient_count = _record_b2b_survey_response_stat(
+            exact_org_key, auth_uid
+        )
 
         if supabase and reminder_id:
             try:
@@ -4764,3 +4928,30 @@ def generate_tts_audio():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5001))
     app.run(host="0.0.0.0", port=port, debug=False)
+
+
+_CHAT_TURN_METRICS = {
+    "turns_total": 0,
+    "fast_path_turns": 0,
+    "llm_gate_turns": 0,
+    "total_duration_ms": 0.0,
+}
+
+
+def record_chat_turn_telemetry(duration_ms: float, gate_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    meta = gate_meta or {}
+    is_fast = meta.get("skipped") == "deterministic_clean_pass"
+    _CHAT_TURN_METRICS["turns_total"] += 1
+    if is_fast:
+        _CHAT_TURN_METRICS["fast_path_turns"] += 1
+    else:
+        _CHAT_TURN_METRICS["llm_gate_turns"] += 1
+    safe_ms = max(0.0, float(duration_ms or 0.0))
+    _CHAT_TURN_METRICS["total_duration_ms"] += safe_ms
+    avg_ms = round(_CHAT_TURN_METRICS["total_duration_ms"] / max(1, _CHAT_TURN_METRICS["turns_total"]), 1)
+    path_label = "deterministic_clean_pass" if is_fast else (meta.get("skipped") or "llm_gate")
+    logging.info(
+        f"CHAT_TURN_METRIC path={path_label} duration_ms={round(safe_ms, 1)} "
+        f"turns_total={_CHAT_TURN_METRICS['turns_total']} fast_path_turns={_CHAT_TURN_METRICS['fast_path_turns']} avg_ms={avg_ms}"
+    )
+    return dict(_CHAT_TURN_METRICS, avg_duration_ms=avg_ms)
