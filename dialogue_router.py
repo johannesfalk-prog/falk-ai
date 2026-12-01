@@ -2,6 +2,7 @@ from prompt_builder import build_falk_system_prompt
 from safety_guardrails import evaluate_safety_and_crisis
 from gate_checker import validate_response_against_gates
 from state_machine import FalkStateMachine
+from pubmed_client import should_fetch_pubmed, fetch_pubmed_sources
 
 def get_supabase():
     import os
@@ -409,6 +410,10 @@ def dialogue_turn():
                 raw_card_ctx = data.get('card_context')
                 resolved_card_context = raw_card_ctx if isinstance(raw_card_ctx, dict) else None
 
+                fetched_pubmed_sources = []
+                if should_fetch_pubmed(user_message, safety_flags=safety_flags, focus_sliders=focus_scores):
+                    fetched_pubmed_sources = fetch_pubmed_sources(user_message, max_results=3)
+
                 pb_kwargs = dict(
                     user_id=raw_user_id,
                     current_dialogue_stage=active_stage,
@@ -425,6 +430,7 @@ def dialogue_turn():
                     session_working_summary=session_working_summary,
                     session_mode=resolved_session_mode,
                     card_context=resolved_card_context,
+                    pubmed_sources=fetched_pubmed_sources,
                 )
                 pb_params = inspect.signature(build_falk_system_prompt).parameters
                 if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in pb_params.values()):
@@ -483,7 +489,8 @@ def dialogue_turn():
             'user_id': raw_user_id,
             'stage': active_stage,
             'stage_num': resolved_num,
-            'max_questions': max_questions
+            'max_questions': max_questions,
+            'sources': locals().get('fetched_pubmed_sources', [])
         }), 200
 
     except Exception as err:

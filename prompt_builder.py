@@ -493,6 +493,7 @@ def build_falk_system_prompt(
     max_questions: Optional[int] = None,
     session_working_summary: Optional[str] = None,
     card_context: Optional[Dict[str, Any]] = None,
+    pubmed_sources: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
     Bygger FALKs 5-lagers systemprompt enligt The Wayjs Prompt Architecture™ (Playbook Vol I Kap 14 & Vol II Modul 5).
@@ -713,4 +714,32 @@ def build_falk_system_prompt(
 
     if extra_layers:
         return f"{_base_prompt}\n\n" + "\n\n".join(extra_layers)
+    if pubmed_sources:
+        source_lines = []
+        for idx, item in enumerate(pubmed_sources[:5], start=1):
+            if not isinstance(item, dict):
+                continue
+            pmid = str(item.get("pmid") or "").strip()
+            title = str(item.get("title") or "").strip()
+            if not pmid or not title:
+                continue
+            year = str(item.get("year") or "").strip()
+            journal = str(item.get("journal") or "").strip()
+            doi = str(item.get("doi") or "").strip()
+            url = str(item.get("url") or f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/").strip()
+            authors = item.get("authors") if isinstance(item.get("authors"), list) else []
+            author_str = ", ".join(str(a).strip() for a in authors[:2] if str(a).strip())
+            meta_parts = [part for part in (author_str, journal, year, f"PMID: {pmid}", f"DOI: {doi}" if doi else "", url) if part]
+            source_lines.append(f"[{idx}] {title} — " + " | ".join(meta_parts))
+        if source_lines:
+            evidence_block = (
+                "\n\nVERIFIERADE PUBMED-KÄLLOR (ENDAST DESSA FÅR HÄNVISAS TILL):\n"
+                + "\n".join(source_lines)
+                + "\n- KÄLLREGLER: Hänvisa tydligt till PMID (och URL/DOI när angivet) för påståenden som bygger på listan ovan. "
+                "Hitta ALDRIG på eller ändra PMID, titel, författare eller år. "
+                "Markera att studier utgör vetenskaplig bakgrund/översikt och inte personlig medicinsk rådgivning eller diagnos."
+            )
+            if isinstance(_base_prompt, str):
+                _base_prompt = _base_prompt + evidence_block
+
     return _base_prompt
