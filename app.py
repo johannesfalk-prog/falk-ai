@@ -2599,6 +2599,205 @@ def _get_active_b2b_admin_membership(auth_uid: str, requested_org_id: Optional[s
     return None, None
 
 
+_WAYJS_LEADERSHIP_ROLES = ("wayjs_leadership", "admin")
+
+
+def _is_wayjs_leadership_user(auth_uid: str, email: Optional[str] = None) -> bool:
+    if not auth_uid:
+        return False
+
+    allowed_ids = {
+        item.strip()
+        for item in os.getenv("WAYJS_LEADERSHIP_USER_IDS", "").split(",")
+        if item.strip()
+    }
+    if auth_uid in allowed_ids:
+        return True
+
+    allowed_emails = {
+        item.strip().lower()
+        for item in os.getenv("WAYJS_LEADERSHIP_EMAILS", "").split(",")
+        if item.strip()
+    }
+    if email and email.strip().lower() in allowed_emails:
+        return True
+
+    if not supabase:
+        return False
+
+    try:
+        mem_res = (
+            supabase.table("organization_members")
+            .select("org_id,role,status")
+            .eq("user_id", auth_uid)
+            .eq("status", "active")
+            .in_("role", list(_WAYJS_LEADERSHIP_ROLES))
+            .limit(10)
+            .execute()
+        )
+        for mem in mem_res.data or []:
+            oid = mem.get("org_id")
+            if not oid:
+                continue
+            org_res = (
+                supabase.table("organizations")
+                .select("id,name,org_type,status")
+                .eq("id", oid)
+                .eq("status", "active")
+                .limit(1)
+                .execute()
+            )
+            for org in org_res.data or []:
+                org_type = str(org.get("org_type") or "").strip().lower()
+                org_name = str(org.get("name") or "").strip().lower()
+                if org_type in ("wayjs", "wayjs_leadership", "internal_leadership") or "wayjs" in org_name:
+                    return True
+    except Exception as e:
+        logging.warning(f"Wayjs ledningskontroll misslyckades för {auth_uid}: {e}")
+
+    return False
+
+
+def _build_wayjs_action_recommendations(stats_payload: dict) -> list[dict]:
+    recs: list[dict] = []
+    a1 = stats_payload.get("a1_value_and_utility") or {}
+    a2 = stats_payload.get("a2_flow_and_dropoff") or {}
+    a3 = stats_payload.get("a3_trends_and_feedback") or {}
+
+    active_curr = int(a1.get("active_users_period") or 0)
+    active_prev = int(a1.get("active_users_prev_period") or 0)
+    returning_users = int(a1.get("returning_users_period") or 0)
+    goals = a1.get("goals") or {}
+    insights = a1.get("insights") or {}
+    calibrations = a1.get("calibrations") or {}
+    feedback = a1.get("feedback") or {}
+
+    convs = int(a2.get("conversations_period") or 0)
+    short_convs = int(a2.get("short_conversations_le_2_msgs") or 0)
+    single_user_turn = int(a2.get("zero_or_single_user_turn_convs") or 0)
+    avg_msgs = float(a2.get("avg_messages_per_conversation") or 0.0)
+
+    pos_fb = int(feedback.get("positive_feedback") or 0)
+    neg_fb = int(feedback.get("negative_feedback") or 0)
+    text_fb_count = int(feedback.get("text_feedback_period") or 0)
+    recent_text_feedback = a3.get("recent_text_feedback") or []
+
+    if convs > 0 and (short_convs / convs >= 0.45 or single_user_turn / convs >= 0.35):
+        recs.append({
+            "id": "dropoff_early_turns",
+            "area": "A2 - Samtalsflöde & Drop-off",
+            "priority": "hög",
+            "title": "Minska tidigt avhopp i nya samtal",
+            "observation": f"{short_convs} av {convs} samtal har högst 2 meddelanden och {single_user_turn} har högst 1 användartur.",
+            "recommended_action": "Förtydliga första svarets konkreta nästa steg och ställ en fokuserad fråga som sänker tröskeln för tur 2.",
+        })
+
+    if active_curr > 0 and (returning_users / active_curr < 0.35):
+        recs.append({
+            "id": "retention_follow_up",
+            "area": "A1 - Nytta & Återkomst",
+            "priority": "hög",
+            "title": "Stärk återkommande användning mellan sessioner",
+            "observation": f"Endast {returning_users} av {active_curr} aktiva användare har minst 2 användarmeddelanden i perioden.",
+            "recommended_action": "Avsluta fler sessioner med ett tydligt mikro-åtagande och koppla det till sparade insikter eller påminnelser.",
+        })
+
+    if active_curr > 0 and int(goals.get("goals_period") or 0) == 0 and int(insights.get("insights_period") or 0) == 0:
+        recs.append({
+            "id": "value_capture_goals_insights",
+            "area": "A1 & A3 - Mål & Insikter",
+            "priority": "medel",
+            "title": "Öka omsättningen av samtal till mål och insikter",
+            "observation": "Inga nya mål eller insikter skapades under vald period trots aktiv samtalsvolym.",
+            "recommended_action": "Föreslå en kort insikt eller ett konkret delmål när användaren formulerat en tydlig riktning i samtalet.",
+        })
+
+    if active_curr > 0 and int(calibrations.get("calibrations_period") or 0) == 0:
+        recs.append({
+            "id": "compass_calibration_cadence",
+            "area": "A1 - Kompass & Kalibrering",
+            "priority": "medel",
+            "title": "Aktivera fler kompasskalibreringar",
+            "observation": "Inga kompasskalibreringar registrerades under vald period.",
+            "recommended_action": "Lyft fram kompasskalibrering som en snabb check-in när användaren upplever obalans eller vill följa upp sin riktning.",
+        })
+
+    if (pos_fb + neg_fb) >= 3 and (neg_fb / (pos_fb + neg_fb)) >= 0.30:
+        recs.append({
+            "id": "negative_feedback_review",
+            "area": "A1 & A3 - Användarfeedback",
+            "priority": "hög",
+            "title": "Granska mönster i negativ feedback och fritextsvar",
+            "observation": f"Negativ feedback utgör {neg_fb} av {pos_fb + neg_fb} betyg ({text_fb_count} fritextsvar i perioden).",
+            "recommended_action": "Gå igenom senaste fritextfeedback i ledningsvyn och justera ton, längd eller styrning där användare saknar konkret hjälp.",
+        })
+
+    if active_prev > 0 and active_curr < active_prev * 0.85:
+        recs.append({
+            "id": "period_activity_dip",
+            "area": "A3 - Utvecklingstrend",
+            "priority": "medel",
+            "title": "Följ upp lägre aktivitet jämfört med föregående period",
+            "observation": f"Aktiva användare gick från {active_prev} föregående period till {active_curr} aktuell period.",
+            "recommended_action": "Jämför tidsseriedata mot eventuella release- eller flödesändringar och följ upp med riktade insatser.",
+        })
+
+    if not recs:
+        recs.append({
+            "id": "steady_baseline",
+            "area": "A1–A3 - Övergripande hälsa",
+            "priority": "låg",
+            "title": "Bibehåll nuvarande nivå och följ upp fritextfeedback löpande",
+            "observation": f"Snittlängd per samtal är {avg_msgs} meddelanden med {len(recent_text_feedback)} synliga fritextsvar.",
+            "recommended_action": "Fortsätt följa dagliga trender och använd fritextfeedback för att finjustera coaching- och reflektionstöd.",
+        })
+
+    return recs
+
+
+@app.route("/api/admin/wayjs-leadership", methods=["GET", "OPTIONS"])
+def api_wayjs_leadership():
+    if request.method == "OPTIONS":
+        return "", 200
+
+    auth_uid, auth_email, _ = _resolve_auth_user()
+    if not auth_uid:
+        return jsonify({"error": "Autentisering krävs."}), 401
+
+    if not _is_wayjs_leadership_user(auth_uid, auth_email):
+        return jsonify({"error": "Åtkomst nekad. Endast Wayjs ledning har behörighet."}), 403
+
+    try:
+        days = int(request.args.get("days", "30"))
+    except ValueError:
+        days = 30
+    days = max(1, min(days, 365))
+
+    if not supabase:
+        return jsonify({"error": "Databaskoppling saknas."}), 500
+
+    try:
+        rpc_res = supabase.rpc("get_wayjs_leadership_stats", {"p_days": days}).execute()
+        stats_payload = rpc_res.data if isinstance(rpc_res.data, dict) else {}
+        if isinstance(rpc_res.data, list) and rpc_res.data and isinstance(rpc_res.data[0], dict):
+            stats_payload = rpc_res.data[0]
+    except Exception as e:
+        logging.error(f"Fel vid hämtning av Wayjs ledningsstatistik: {e}")
+        return jsonify({"error": "Kunde inte hämta ledningsstatistik."}), 500
+
+    recommendations = _build_wayjs_action_recommendations(stats_payload)
+    a3 = stats_payload.get("a3_trends_and_feedback") or {}
+    recent_text_feedback = a3.get("recent_text_feedback") or []
+
+    return jsonify({
+        "status": "success",
+        "days": days,
+        "stats": stats_payload,
+        "recommendations": recommendations,
+        "recent_text_feedback": recent_text_feedback,
+    }), 200
+
+
 @app.route("/api/b2b/join", methods=["POST", "OPTIONS"])
 def b2b_join_organization():
     if request.method == "OPTIONS":
