@@ -1911,7 +1911,23 @@ def handle_feedback():
 
     msg_id = data.get("message_id")
     session_id = data.get("session_id")
-    excerpt = str(data.get("message_excerpt") or data.get("message_content") or "").strip()[:300]
+    raw_inc = data.get("include_context")
+    if isinstance(raw_inc, bool):
+        include_ctx = raw_inc
+    elif isinstance(raw_inc, str) and raw_inc.strip().lower() in ("true", "1", "yes"):
+        include_ctx = True
+    elif isinstance(raw_inc, str) and raw_inc.strip().lower() in ("false", "0", "no"):
+        include_ctx = False
+    else:
+        include_ctx = None
+
+    raw_excerpt = str(data.get("message_excerpt") or data.get("message_content") or "").strip()[:300]
+    if include_ctx is False:
+        excerpt = ""
+    elif include_ctx is True:
+        excerpt = raw_excerpt
+    else:
+        excerpt = raw_excerpt if data.get("message_excerpt") is not None else ""
     text = str(data.get("comment") if data.get("comment") is not None else data.get("feedback_text", "")).strip()
 
     uuid_re = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -1946,6 +1962,7 @@ def handle_feedback():
                     "session_id": session_id,
                     "rating": rating,
                     "feedback_text": text,
+                    "include_context": include_ctx,
                     "message_excerpt": excerpt,
                 },
             }).execute()
