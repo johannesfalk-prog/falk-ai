@@ -2888,6 +2888,27 @@ def api_wayjs_leadership():
         if not enriched.get("message_excerpt") and mid and mid not in opt_out_msg_ids:
             if mid in excerpts_by_msg_id:
                 enriched["message_excerpt"] = excerpts_by_msg_id[mid]
+        if not enriched.get("message_excerpt") and enriched.get("context_mode") != "excluded":
+            try:
+                fb_txt = str(enriched.get("feedback_text") or enriched.get("comment") or "").strip()
+                fb_uid = str(enriched.get("user_id") or "").strip()
+                q = supabase.table("falk_system_logs").select("user_id,details,created_at").eq("event_type", "user_feedback").order("created_at", desc=True).limit(50)
+                if fb_uid:
+                    q = q.eq("user_id", fb_uid)
+                lres = q.execute()
+                for lrow in lres.data or []:
+                    ldet = lrow.get("details") if isinstance(lrow, dict) else {}
+                    if not isinstance(ldet, dict):
+                        continue
+                    if ldet.get("include_context") is False:
+                        continue
+                    lexc = str(ldet.get("message_excerpt") or "").strip()
+                    ltxt = str(ldet.get("feedback_text") or "").strip()
+                    if lexc and (not fb_txt or ltxt == fb_txt):
+                        enriched["message_excerpt"] = lexc
+                        break
+            except Exception as e_fb_ctx:
+                logging.warning(f"Fallback-uppslag av FALK-kontext misslyckades: {e_fb_ctx}")
         recent_text_feedback.append(enriched)
 
     return jsonify({
