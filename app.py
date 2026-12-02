@@ -2894,6 +2894,20 @@ def api_wayjs_leadership():
     except Exception as e_recent_logs:
         logging.warning(f"Kunde inte läsa feedbackloggar för opt-out-kontroll: {e_recent_logs}")
 
+    recent_feedback_logs = []
+    try:
+        recent_logs_res = (
+            supabase.table("falk_system_logs")
+                .select("user_id,details,created_at")
+                .eq("event_type", "user_feedback")
+                .order("created_at", desc=True)
+                .limit(100)
+                .execute()
+            )
+        recent_feedback_logs = recent_logs_res.data or []
+    except Exception as e_recent_logs:
+        logging.warning(f"Kunde inte läsa feedbackloggar för opt-out-kontroll: {e_recent_logs}")
+
     for item in raw_feedback:
         if not isinstance(item, dict):
             continue
@@ -2919,23 +2933,22 @@ def api_wayjs_leadership():
                 ltxt = str(ldet.get("feedback_text") or "").strip()
                 lexc = str(ldet.get("message_excerpt") or "").strip()
 
-                same_msg = bool(mid and lmid and mid == lmid)
-                same_user_and_text = bool(fb_txt and ltxt == fb_txt and (not fb_uid or not luid or fb_uid == luid))
+                same_user = (not fb_uid or not luid or fb_uid == luid)
+                same_msg = bool(mid and lmid and mid == lmid and same_user)
+                same_text = bool(fb_txt and ltxt == fb_txt and same_user)
 
-                if same_msg or same_user_and_text:
+                if same_msg or same_text:
                     if ldet.get("include_context") is False:
                         explicit_opt_out = True
                         matched_excerpt = ""
                         break
-                    if lexc and not matched_excerpt:
+                    if ldet.get("include_context") is True and lexc and not matched_excerpt:
                         matched_excerpt = lexc
 
         if explicit_opt_out:
             enriched["message_excerpt"] = ""
             enriched["context_mode"] = "excluded"
         else:
-            if not enriched.get("message_excerpt") and mid and mid in excerpts_by_msg_id:
-                enriched["message_excerpt"] = excerpts_by_msg_id[mid]
             if not enriched.get("message_excerpt") and matched_excerpt:
                 enriched["message_excerpt"] = matched_excerpt
 
