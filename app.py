@@ -2880,35 +2880,65 @@ def api_wayjs_leadership():
             except Exception as e:
                 logging.warning(f"Kunde inte slå upp meddelandetext i messages: {e}")
 
+    recent_feedback_logs = []
+    try:
+        recent_logs_res = (
+            supabase.table("falk_system_logs")
+            .select("user_id,details,created_at")
+            .eq("event_type", "user_feedback")
+            .order("created_at", desc=True)
+            .limit(100)
+            .execute()
+        )
+        recent_feedback_logs = recent_logs_res.data or []
+    except Exception as e_recent_logs:
+        logging.warning(f"Kunde inte läsa feedbackloggar för opt-out-kontroll: {e_recent_logs}")
+
     for item in raw_feedback:
         if not isinstance(item, dict):
             continue
         enriched = dict(item)
         mid = str(enriched.get("message_id") or "").strip()
-        if not enriched.get("message_excerpt") and mid and mid not in opt_out_msg_ids:
-            if mid in excerpts_by_msg_id:
-                enriched["message_excerpt"] = excerpts_by_msg_id[mid]
-        if not enriched.get("message_excerpt") and enriched.get("context_mode") != "excluded":
-            try:
-                fb_txt = str(enriched.get("feedback_text") or enriched.get("comment") or "").strip()
-                fb_uid = str(enriched.get("user_id") or "").strip()
-                q = supabase.table("falk_system_logs").select("user_id,details,created_at").eq("event_type", "user_feedback").order("created_at", desc=True).limit(50)
-                if fb_uid:
-                    q = q.eq("user_id", fb_uid)
-                lres = q.execute()
-                for lrow in lres.data or []:
-                    ldet = lrow.get("details") if isinstance(lrow, dict) else {}
-                    if not isinstance(ldet, dict):
-                        continue
+        fb_txt = str(enriched.get("feedback_text") or enriched.get("comment") or "").strip()
+        fb_uid = str(enriched.get("user_id") or "").strip()
+
+        explicit_opt_out = (
+            enriched.get("context_mode") == "excluded"
+            or enriched.get("include_context") is False
+            or (bool(mid) and mid in opt_out_msg_ids)
+        )
+
+        matched_excerpt = ""
+        if not explicit_opt_out:
+            for lrow in recent_feedback_logs:
+                if not isinstance(lrow, dict):
+                    continue
+                ldet = lrow.get("details") if isinstance(lrow.get("details"), dict) else {}
+                luid = str(lrow.get("user_id") or "").strip()
+                lmid = str(ldet.get("message_id") or "").strip()
+                ltxt = str(ldet.get("feedback_text") or "").strip()
+                lexc = str(ldet.get("message_excerpt") or "").strip()
+
+                same_msg = bool(mid and lmid and mid == lmid)
+                same_user_and_text = bool(fb_txt and ltxt == fb_txt and (not fb_uid or not luid or fb_uid == luid))
+
+                if same_msg or same_user_and_text:
                     if ldet.get("include_context") is False:
-                        continue
-                    lexc = str(ldet.get("message_excerpt") or "").strip()
-                    ltxt = str(ldet.get("feedback_text") or "").strip()
-                    if lexc and (not fb_txt or ltxt == fb_txt):
-                        enriched["message_excerpt"] = lexc
+                        explicit_opt_out = True
+                        matched_excerpt = ""
                         break
-            except Exception as e_fb_ctx:
-                logging.warning(f"Fallback-uppslag av FALK-kontext misslyckades: {e_fb_ctx}")
+                    if lexc and not matched_excerpt:
+                        matched_excerpt = lexc
+
+        if explicit_opt_out:
+            enriched["message_excerpt"] = ""
+            enriched["context_mode"] = "excluded"
+        else:
+            if not enriched.get("message_excerpt") and mid and mid in excerpts_by_msg_id:
+                enriched["message_excerpt"] = excerpts_by_msg_id[mid]
+            if not enriched.get("message_excerpt") and matched_excerpt:
+                enriched["message_excerpt"] = matched_excerpt
+
         recent_text_feedback.append(enriched)
 
     return jsonify({
