@@ -38,6 +38,7 @@ LIFE_DIMENSIONS: List[str] = [
     "Svagheter",
     "Drömmar",
     "Egna minnen",
+    "Intresse",
 ]
 
 _AREA_KEYWORDS: Dict[str, List[str]] = {
@@ -60,6 +61,7 @@ _DIMENSION_KEYWORDS: Dict[str, List[str]] = {
     "Svagheter": ["svaghet", "svagheter", "dålig på", "svårt med", "fastnar", "låsning", "skjuter upp", "prokrastinerar", "undviker"],
     "Drömmar": ["dröm", "drömmar", "längtar efter", "vision", "framtid", "en dag vill jag", "mål"],
     "Egna minnen": ["minns", "minne", "minnen", "jag kommer ihåg", "en gång när", "tillfälle"],
+    "Intresse": ["intresse", "intressen", "nyfiken på", "vill lära mig", "utforska", "brinner för"],
 }
 
 _LOCK_KEYWORDS: List[str] = [
