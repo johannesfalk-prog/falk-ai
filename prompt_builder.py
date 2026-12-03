@@ -400,6 +400,12 @@ def _build_session_protocol_layer(session_mode=None, final_compass: bool = False
                 mins = 15
             if mins not in (15, 30, 60):
                 mins = 15
+            time_expired = bool(session_mode.get("time_expired"))
+            extension_active = bool(session_mode.get("extension_active"))
+            extension_used = bool(session_mode.get("extension_used"))
+            goal_confirmed = bool(session_mode.get("goal_confirmed"))
+            needs_plus_five = time_expired and not extension_used and not goal_confirmed
+            in_plus_five_forced_close = extension_active or (time_expired and extension_used)
             pace = (
                 "Kort fokus (15 min): håll varje steg koncist (2-4 meningar) och landa i ett tydligt nästa steg."
                 if mins == 15
@@ -407,10 +413,35 @@ def _build_session_protocol_layer(session_mode=None, final_compass: bool = False
                 if mins == 30
                 else "Djup session (60 min): ge gott utrymme för reflektion, flera perspektiv och långsiktig riktning."
             )
+            if needs_plus_five:
+                time_rule = (
+                    f"Ordinarie tid ({mins} min) har löpt ut och antingen klarhet saknas eller användaren har ännu inte uttryckligen bekräftat "
+                    f"att målet för '{spec['title']}' ({spec['goal']}) är nått. Lägg till +5 minuter och styr samtalet mot ett tydligt AVSLUT "
+                    f"där användaren ska nå och bekräfta den punkt som rubriken avser."
+                )
+            elif in_plus_five_forced_close:
+                time_rule = (
+                    f"TILLÄGGSTID (+5 MIN – TVINGANDE AVSLUT): Sessionen befinner sig i de tillagda +5 minuterna efter {mins} min. "
+                    f"Styr målmedvetet mot ett tydligt och samlat AVSLUT där användaren ska nå och uttryckligen bekräfta den punkt som "
+                    f"rubriken '{spec['title']}' ({spec['goal']}) avser."
+                )
+            else:
+                time_rule = (
+                    f"Ordinarie tidsram är {mins} min. För att stänga sessionen/rubriken utan +5 min förlängning krävs BÅDE klarhet i samtalet "
+                    f"OCH att användaren uttryckligen bekräftat att man nått det som rubriken '{spec['title']}' ({spec['goal']}) säger. "
+                    f"Om klarhet saknas eller användaren inte bekräftat när tiden löpt ut: lägg till +5 minuter."
+                )
+            confirmation_status = (
+                "Användaren har uttryckligen bekräftat rubrikens mål."
+                if goal_confirmed
+                else "Användaren har ännu inte uttryckligen bekräftat rubrikens mål."
+            )
             blocks.append(
                 f"=== COMPASS SESSION™: {spec['title'].upper()} ({mins} MIN) ===\n"
                 f"Syfte: {spec['goal']}\n"
                 f"Tempo: {pace}\n"
+                f"Tids- & målregel: {time_rule}\n"
+                f"Bekräftelseläge: {confirmation_status}\n"
                 "Struktur: Följ Wayjs Dialogue (Trygghet -> Förståelse -> Utforskande -> Perspektiv -> Klarhet -> Handling -> Reflektion). "
                 "När sessionen närmar sig avslut, bjud in användaren att sammanfatta tre delar: "
                 "1) Det jag har förstått om mig själv, 2) Det viktigaste jag vill ta med mig, 3) Mitt nästa steg."

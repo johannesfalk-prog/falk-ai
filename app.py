@@ -917,7 +917,14 @@ def handle_chat():
                     dur = 15
                 if dur not in (15, 30, 60):
                     dur = 15
-                sanitized_session_mode = {"track": track, "duration_minutes": dur}
+                sanitized_session_mode = {
+                    "track": track,
+                    "duration_minutes": dur,
+                    "time_expired": bool(raw_session.get("time_expired")),
+                    "extension_active": bool(raw_session.get("extension_active")),
+                    "extension_used": bool(raw_session.get("extension_used")),
+                    "goal_confirmed": bool(raw_session.get("goal_confirmed")),
+                }
         final_compass_flag = bool(data.get("final_compass"))
 
     if is_moderator_session:
