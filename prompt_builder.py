@@ -642,11 +642,22 @@ def build_falk_system_prompt(
                 + "- DOSERING & INTEGRITET: Väv in HÖGST EN (1) relevant tråd när den faktiskt skapar klarhet. Redovisa aldrig minnen mekaniskt och säg aldrig 'Enligt mina anteckningar...' eller 'Jag ser i din profil...'.\n"
                 "- NÄR MINNET SKA VILA (PLAYBOOK 10.15): Vid rent småprat (Medvind), akut belastning eller när användaren tydligt byter riktning ska historiken vila."
             )
+
+            knowledge_and_metaphor_block = (
+                "# KUNSKAPSKARTA, GRADVIS PROGRESSION & LÅSNINGSMETAFORER (C1/C2):\n"
+                "- 8 UTVECKLINGSOMRÅDEN: Hälsa & Träning, Jobb & Karriär, Finans, Spiritualitet, Intim relation, Personlig utveckling, Ägodelar, Familj.\n"
+                "- 8 LIVSDIMENSIONER: Uppväxt, Trauman, Värderingar, Hobby, Styrkor, Svagheter, Drömmar, Egna minnen.\n"
+                "- GRADVIS PROCESS (ALDRIG FÖRHÖR): Bygg förståelse över tid i naturlig samtalstakt. Fråga inte efter allt på en gång och gör aldrig en checklista eller utfrågning. Väg in vad som redan är känt och vad som mår bäst av att vänta till rätt tillfälle.\n"
+                "- VARSAMHET VID KÄNSLIGA SPÅR: Särskilt kring Trauman och Intim relation ska utforskning ske varsamt, frivilligt och i användarens takt utan att pressa fram djup innan trygghet och relevans finns.\n"
+                "- METAFORER VID LÅSNINGAR & FÖRKLARINGAR: När användaren upplever låsningar, kör fast eller behöver göra något svårare mer begripligt, använd en konkret, vardagsnära metafor eller liknelse (gärna knuten till det som användaren delat, t.ex. hobby, minnen eller riktning) så att hen lättare kan relatera och se en ny väg framåt - alltid inom gällande frågebudget och utan att döma."
+            )
             continuity_block = (
                 "\n\nKONTINUITET & KOMPASS (THE WAYJS CONTINUITY SYSTEM™):\n"
                 + "\n\n".join(parts)
                 + "\n\n"
                 + continuity_rules
+                + "\n\n"
+                + knowledge_and_metaphor_block
             )
 
     variant_key = response_variant if response_variant in VARIANT_INSTRUCTIONS else "default"

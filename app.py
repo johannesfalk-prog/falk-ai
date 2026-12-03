@@ -24,7 +24,13 @@ from b2b_extensions import (
 )
 from dotenv import load_dotenv
 from pdf_exporter import generate_session_pdf_html
-from vector_memory import retrieve_rag_memories, store_memory_vector
+from vector_memory import (
+    DEVELOPMENT_AREAS,
+    LIFE_DIMENSIONS,
+    classify_memory_content,
+    retrieve_rag_memories,
+    store_memory_vector,
+)
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -342,33 +348,90 @@ def _apply_gate_filter(
 
 
 def _maybe_store_continuity_vector(uid: str, session_id: Optional[str], user_message: str) -> None:
-    """
-    Sparar selektivt långsiktiga utvecklingsmarkörer (värderingar, riktning, mål,
-    mönster, lärdomar) i vektorlagret i bakgrunden för inloggade användare.
-    """
     if not uid or not user_message or len(user_message.strip()) < 35:
         return
     markers = (
         "värdering", "viktigt för mig", "riktning", "nordstjärna", "mål",
         "mönster", "lärdom", "insikt", "beslut", "rädd för", "längtar efter",
         "vill förändra", "gräns", "balans", "syfte", "mening",
+        "fastnar", "låsning", "låser sig", "minns", "minnen", "uppväxt",
+        "familj", "relation", "jobb", "träning", "hälsa", "dröm",
     )
     lowered = user_message.lower()
     if not any(m in lowered for m in markers):
         return
+
+    trimmed = user_message.strip()[:800]
+    classification = classify_memory_content(trimmed)
 
     def _worker():
         try:
             store_memory_vector(
                 user_id=uid,
                 session_id=session_id or "general",
-                content=user_message.strip()[:800],
+                content=trimmed,
                 memory_layer="LONG_TERM",
+                development_area=classification.get("development_area"),
+                life_dimension=classification.get("life_dimension"),
+                progression_stage=(classification.get("progression") or {}).get("readiness"),
+                has_lock=bool((classification.get("metaphor_support") or {}).get("lock_detected")),
+                extra_metadata={
+                    "capture_mode": "gradual_background",
+                    "development_areas": classification.get("development_areas") or [],
+                    "life_dimensions": classification.get("life_dimensions") or [],
+                },
             )
         except Exception as e:
             logging.warning(f"Bakgrundslagring i vector_memory misslyckades: {e}")
 
     threading.Thread(target=_worker, daemon=True).start()
+def _build_continuity_knowledge_clue(context_items: List[str]) -> Optional[str]:
+    if not context_items:
+        return None
+    known_areas: List[str] = []
+    known_dimensions: List[str] = []
+    metaphor_anchors: List[str] = []
+    has_lock = False
+
+    for raw in context_items:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        cls = classify_memory_content(text)
+        area = cls.get("development_area")
+        dim = cls.get("life_dimension")
+        if area and area not in known_areas:
+            known_areas.append(area)
+        if dim and dim not in known_dimensions:
+            known_dimensions.append(dim)
+        if (cls.get("metaphor_support") or {}).get("lock_detected"):
+            has_lock = True
+        if dim in ("Hobby", "Egna minnen", "Värderingar", "Drömmar") or area in ("Spiritualitet", "Personlig utveckling"):
+            compact = " ".join(text.split())
+            if compact and compact[:90] not in metaphor_anchors:
+                metaphor_anchors.append(compact[:90])
+
+    if not known_areas and not known_dimensions and not metaphor_anchors and not has_lock:
+        return None
+
+    missing_areas = [a for a in DEVELOPMENT_AREAS if a not in known_areas]
+    missing_dims = [d for d in LIFE_DIMENSIONS if d not in known_dimensions]
+
+    parts: List[str] = ["[Kunskapskarta · gradvis progression]"]
+    if known_areas:
+        parts.append(f"Kända områdesspår: {', '.join(known_areas[:5])}.")
+    if known_dimensions:
+        parts.append(f"Kända dimensionsspår: {', '.join(known_dimensions[:5])}.")
+    unexplored_hint = [x for x in (missing_areas[:3] + missing_dims[:3]) if x not in ("Trauman", "Intim relation")]
+    if unexplored_hint:
+        parts.append(f"Ännu ej utforskat (invänta naturligt tillfälle, ej förhör): {', '.join(unexplored_hint[:4])}.")
+    parts.append("Trauman & Intim relation hanteras varsamt först när trygghet och relevans uppstår.")
+    if has_lock or metaphor_anchors:
+        anchor_txt = f" Anker: {metaphor_anchors[0]}." if metaphor_anchors else ""
+        lock_txt = " Låsning/motstånd märks – överväg konkret vardagsmetafor.{anchor_txt}".format(anchor_txt=anchor_txt)
+        parts.append(lock_txt.strip())
+
+    return " ".join(parts)
 
 
 def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
@@ -568,6 +631,9 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
         logging.warning(f"Kunde inte hämta compass_scores: {e}")
 
     ordered_memories = reminders_ctx + goals_ctx + memories_ctx + journal_ctx + insights_ctx
+    knowledge_clue = _build_continuity_knowledge_clue(ordered_memories)
+    if knowledge_clue:
+        ordered_memories.append(knowledge_clue)
     return ordered_memories, compass_summary
 
 
