@@ -3,6 +3,16 @@ from safety_guardrails import evaluate_safety_and_crisis
 from gate_checker import validate_response_against_gates
 from state_machine import FalkStateMachine
 from pubmed_client import should_fetch_pubmed, fetch_pubmed_sources
+try:
+    from vector_memory import LIFE_DIMENSIONS as _FALK_PROFILE_AREAS, _DIMENSION_KEYWORDS as _FALK_PROFILE_KEYWORDS
+except Exception:
+    _FALK_PROFILE_AREAS = [
+        "Värderingar", "Övertygelser", "Personlighet", "Intressen och hobby",
+        "Drivkrafter", "Behov", "Erfarenheter", "Relationer", "Identitet",
+        "Känsloliv", "Tankemönster", "Beteenden", "Drömmar och ambitioner",
+        "Livsåskådning", "Förmågor",
+    ]
+    _FALK_PROFILE_KEYWORDS = {}
 
 def get_supabase():
     import os
@@ -108,16 +118,116 @@ def generate_chapter_meta(user_message, current_summary=""):
         print("⚠️ Notering vid kapitelmeta-generering:", e)
         return f"Insikt: {user_message[:25]}...", f"Reflektion kring: {user_message}"
 
+def _canonical_profile_category(label: str) -> str:
+    slug = (
+        str(label or "")
+        .strip()
+        .lower()
+        .replace("å", "a")
+        .replace("ä", "a")
+        .replace("ö", "o")
+    )
+    slug = "".join(ch if ch.isalnum() else "_" for ch in slug).strip("_")
+    while "__" in slug:
+        slug = slug.replace("__", "_")
+    return f"profil:{slug}" if slug else "LONG_TERM"
+
+
+def _detect_profile_category(text: str, raw_category: str = "") -> str:
+    norm_raw = str(raw_category or "").strip()
+    if norm_raw.startswith("profil:"):
+        return norm_raw
+    for area in _FALK_PROFILE_AREAS:
+        if area.lower() == norm_raw.lower():
+            return _canonical_profile_category(area)
+    lowered = str(text or "").lower()
+    for area in _FALK_PROFILE_AREAS:
+        if area.lower() in lowered:
+            return _canonical_profile_category(area)
+        for kw in _FALK_PROFILE_KEYWORDS.get(area, []):
+            if kw.lower() in lowered:
+                return _canonical_profile_category(area)
+    return norm_raw or "LONG_TERM"
+
+
+def save_deduplicated_memory(db_client, user_id: str, category: str, content: str, merge: bool = True):
+    if not db_client or not user_id or not str(content or "").strip():
+        return None
+    clean_content = " ".join(str(content).strip().split())
+    target_category = _detect_profile_category(clean_content, category)
+    existing_res = (
+        db_client.table("falk_memory")
+        .select("id, category, content")
+        .eq("user_id", user_id)
+        .execute()
+    )
+    existing_rows = existing_res.data if hasattr(existing_res, "data") and existing_res.data else []
+
+    matched_row = None
+    for row in existing_rows:
+        if str(row.get("category") or "").strip() == target_category:
+            matched_row = row
+            break
+
+    if not matched_row and target_category == "LONG_TERM":
+        for row in existing_rows:
+            existing_text = str(row.get("content") or "").strip()
+            if existing_text.lower() == clean_content.lower():
+                matched_row = row
+                break
+            shorter, longer = (
+                (existing_text.lower(), clean_content.lower())
+                if len(existing_text) <= len(clean_content)
+                else (clean_content.lower(), existing_text.lower())
+            )
+            if len(shorter) >= 24 and shorter in longer:
+                matched_row = row
+                break
+
+    if matched_row and matched_row.get("id"):
+        old_text = str(matched_row.get("content") or "").strip()
+        if merge and old_text and old_text.lower() != clean_content.lower():
+            if clean_content.lower() in old_text.lower():
+                merged_text = old_text
+            elif old_text.lower() in clean_content.lower():
+                merged_text = clean_content
+            else:
+                merged_text = f"{old_text} | {clean_content}"
+        else:
+            merged_text = clean_content
+        update_res = (
+            db_client.table("falk_memory")
+            .update({"category": target_category, "content": merged_text})
+            .eq("id", matched_row["id"])
+            .eq("user_id", user_id)
+            .execute()
+        )
+        return update_res.data
+
+    insert_res = (
+        db_client.table("falk_memory")
+        .insert({
+            "user_id": user_id,
+            "category": target_category,
+            "content": clean_content,
+        })
+        .execute()
+    )
+    return insert_res.data
+
+
 def extract_and_save_memory(user_id, user_message):
     api_key = os.environ.get('OPENAI_API_KEY')
     if not api_key or not supabase_client:
         print("⚠️ Saknar OpenAI API Key eller Supabase Client vid minnesextrahering!")
         return
-    
+
     try:
         client = openai.OpenAI(api_key=api_key)
+        areas_csv = ", ".join(_FALK_PROFILE_AREAS)
         prompt = (
-            "Du är minnesredaktör för Falk. Analysera om meddelandet innehåller en långsiktig insikt, värdering, Nordstjärna eller hinder.\n"
+            "Du är minnesredaktör för Falk. Analysera om meddelandet innehåller en långsiktig insikt, värdering, Nordstjärna, vanor, relationer, behov, mål eller hinder.\n"
+            f"Om meddelandet tydligt hör till något av dessa områden ({areas_csv}), ange det området i category; annars använd LONG_TERM.\n"
             f"Meddelande: \"{user_message}\"\n\n"
             "Returnera JSON exakt på formatet:\n"
             "{\"has_memory\": true, \"category\": \"LONG_TERM\", \"content\": \"Beskrivning av minnet\"}\n"
@@ -133,22 +243,23 @@ def extract_and_save_memory(user_id, user_message):
         if "```" in content:
             content = content.replace("```json", "").replace("```", "").strip()
         parsed = json.loads(content)
-        
+
         print(f"🔍 Minnes-LLM Parsad utskrift: {parsed}")
 
         if parsed.get('has_memory'):
-            # Inkludera category för att uppfylla Supabase NOT NULL constraint
-            memory_data = {
-                'user_id': user_id,
-                'category': parsed.get('category', 'LONG_TERM'),
-                'content': parsed.get('content', user_message)
-            }
-            db_res = supabase_client.table('falk_memory').insert(memory_data).execute()
-            print(f"✅ Supabase Insert Framgångsrik i falk_memory: {db_res.data}")
+            db_data = save_deduplicated_memory(
+                supabase_client,
+                user_id=user_id,
+                category=parsed.get('category', 'LONG_TERM'),
+                content=parsed.get('content', user_message),
+                merge=True,
+            )
+            print(f"✅ Supabase Deduplicerad Sparning Framgångsrik i falk_memory: {db_data}")
         else:
             print("ℹ️ Ingen minnesmarkör identifierades av LLM.")
     except Exception as e:
         print("❌ FEL VID MINNESEXTRAHERING:", e)
+
 
 @dialogue_bp.route('/schema-check', methods=['GET'])
 def schema_check():

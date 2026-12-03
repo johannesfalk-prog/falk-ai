@@ -1476,7 +1476,36 @@ def get_compass_journal():
         return jsonify({"status": "error", "message": "Kunde inte hämta journalen."}), 500
 
 
-@app.route("/api/memories", methods=["GET", "OPTIONS"])
+def _canonical_area_category(label: str) -> str:
+    slug = (
+        str(label or "")
+        .strip()
+        .lower()
+        .replace("å", "a")
+        .replace("ä", "a")
+        .replace("ö", "o")
+    )
+    slug = "".join(ch if ch.isalnum() else "_" for ch in slug).strip("_")
+    while "__" in slug:
+        slug = slug.replace("__", "_")
+    return f"profil:{slug}" if slug else "LONG_TERM"
+
+
+def _resolve_area_category(raw_category: str, content: str = "") -> str:
+    norm = str(raw_category or "").strip()
+    if norm.startswith("profil:"):
+        return norm
+    for item in LIFE_DIMENSIONS:
+        if item.lower() == norm.lower():
+            return _canonical_area_category(item)
+    lowered = f"{norm} {content}".lower()
+    for item in LIFE_DIMENSIONS:
+        if item.lower() in lowered:
+            return _canonical_area_category(item)
+    return norm or "LONG_TERM"
+
+
+@app.route("/api/memories", methods=["GET", "POST", "OPTIONS"])
 def get_user_memories():
     if request.method == "OPTIONS":
         return "", 200
@@ -1485,6 +1514,67 @@ def get_user_memories():
         return jsonify({"status": "error", "message": "Autentisering krävs."}), 401
     if not supabase:
         return jsonify({"status": "error", "message": "Databas ej tillgänglig."}), 503
+
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        clean_content = " ".join(str(data.get("content") or "").strip().split())
+        if not clean_content:
+            return jsonify({"status": "error", "message": "Innehåll saknas."}), 400
+        if len(clean_content) > 2000:
+            return jsonify({"status": "error", "message": "Texten är för lång."}), 400
+        target_cat = _resolve_area_category(
+            str(data.get("category") or data.get("area") or "LONG_TERM"),
+            clean_content,
+        )
+        merge_existing = bool(data.get("merge", False))
+        try:
+            existing_res = (
+                supabase.table("falk_memory")
+                .select("id, category, content, created_at")
+                .eq("user_id", auth_uid)
+                .execute()
+            )
+            existing_rows = existing_res.data or []
+            matched = next(
+                (r for r in existing_rows if str(r.get("category") or "").strip() == target_cat),
+                None,
+            )
+            if matched and matched.get("id"):
+                prev_text = str(matched.get("content") or "").strip()
+                if merge_existing and prev_text and prev_text.lower() != clean_content.lower():
+                    if clean_content.lower() in prev_text.lower():
+                        final_text = prev_text
+                    elif prev_text.lower() in clean_content.lower():
+                        final_text = clean_content
+                    else:
+                        final_text = f"{prev_text} | {clean_content}"
+                else:
+                    final_text = clean_content
+                upd = (
+                    supabase.table("falk_memory")
+                    .update({"category": target_cat, "content": final_text})
+                    .eq("id", matched["id"])
+                    .eq("user_id", auth_uid)
+                    .execute()
+                )
+                row_out = (upd.data or [matched])[0]
+                return jsonify({"status": "success", "memory": row_out, "deduplicated": True}), 200
+
+            ins = (
+                supabase.table("falk_memory")
+                .insert({
+                    "user_id": auth_uid,
+                    "category": target_cat,
+                    "content": clean_content,
+                })
+                .execute()
+            )
+            row_out = (ins.data or [None])[0]
+            return jsonify({"status": "success", "memory": row_out, "deduplicated": False}), 200
+        except Exception as e:
+            logging.error(f"Fel vid sparande av falk_memory: {e}")
+            return jsonify({"status": "error", "message": "Kunde inte spara minnet."}), 500
+
     try:
         res = (
             supabase.table("falk_memory")
@@ -1916,6 +2006,64 @@ def handle_reminders(item_id=None):
         return jsonify({"status": "success"}), 200
 
 
+def _sync_calibration_to_memory_areas(db_client, user_id: str, scores: dict, segment: str = "b2c"):
+    if not db_client or not user_id or not isinstance(scores, dict) or not scores:
+        return
+    try:
+        area_map = {
+            "Personlig": ("Identitet", "Personlig kompass"),
+            "personal": ("Identitet", "Personlig kompass"),
+            "Relation": ("Relationer", "Relationskompass"),
+            "relation": ("Relationer", "Relationskompass"),
+            "Arbete": ("Drivkrafter", "Arbetskompass"),
+            "work": ("Drivkrafter", "Arbetskompass"),
+            "Liv": ("Livsåskådning", "Livskompass"),
+            "life": ("Livsåskådning", "Livskompass"),
+            "Hälsa & Träning": ("Behov", "Hälsa & Träning"),
+            "Jobb & Karriär": ("Drivkrafter", "Jobb & Karriär"),
+            "Finans": ("Beteenden", "Finans"),
+            "Spiritualitet": ("Livsåskådning", "Spiritualitet"),
+            "Intim relation": ("Relationer", "Intim relation"),
+            "Personlig utveckling": ("Förmågor", "Personlig utveckling"),
+            "Ägodelar": ("Beteenden", "Ägodelar"),
+            "Familj": ("Relationer", "Familj"),
+        }
+        grouped: dict[str, list[str]] = {}
+        for key, val in scores.items():
+            mapping = area_map.get(str(key))
+            if not mapping:
+                continue
+            target_label, display_name = mapping
+            cat_key = _canonical_area_category(target_label)
+            grouped.setdefault(cat_key, []).append(f"{display_name}: {val}%")
+
+        existing_res = (
+            db_client.table("falk_memory")
+            .select("id, category, content")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        existing_rows = existing_res.data or []
+        by_cat = {str(r.get("category") or "").strip(): r for r in existing_rows}
+
+        for cat_key, items in grouped.items():
+            summary_part = f"Kalibrerat nuläge ({segment.upper()}) — " + ", ".join(items)
+            existing = by_cat.get(cat_key)
+            if existing and existing.get("id"):
+                prev = str(existing.get("content") or "").strip()
+                base_prev = prev.split(" | Kalibrerat nuläge (")[0].strip()
+                merged = f"{base_prev} | {summary_part}" if base_prev and summary_part not in base_prev else summary_part
+                db_client.table("falk_memory").update({"content": merged}).eq("id", existing["id"]).eq("user_id", user_id).execute()
+            else:
+                db_client.table("falk_memory").insert({
+                    "user_id": user_id,
+                    "category": cat_key,
+                    "content": summary_part,
+                }).execute()
+    except Exception as e:
+        logging.warning(f"Kunde inte synka kalibrering till falk_memory: {e}")
+
+
 @app.route("/api/calibration", methods=["GET", "POST", "OPTIONS"])
 def handle_calibration():
     if request.method == "OPTIONS":
@@ -1998,6 +2146,7 @@ def handle_calibration():
                     "user_id": auth_uid,
                     "scores": b2b_scores,
                 }).execute()
+                _sync_calibration_to_memory_areas(supabase, auth_uid, b2b_scores, segment="b2b")
                 return jsonify({"status": "success", "segment": "b2b", "data": res.data}), 200
             except Exception as e:
                 logging.error(f"Kunde inte spara B2B-kompasskalibrering: {e}")
@@ -2042,6 +2191,7 @@ def handle_calibration():
                 "user_id": auth_uid,
                 "scores": scores,
             }).execute()
+            _sync_calibration_to_memory_areas(supabase, auth_uid, scores, segment="b2c")
             return jsonify({"status": "success", "data": res.data}), 200
         except Exception as e:
             logging.error(f"Kunde inte spara kompasskalibrering: {e}")
