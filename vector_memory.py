@@ -30,15 +30,21 @@ DEVELOPMENT_AREAS: List[str] = [
 ]
 
 LIFE_DIMENSIONS: List[str] = [
-    "Uppväxt",
-    "Trauman",
     "Värderingar",
-    "Hobby",
-    "Styrkor",
-    "Svagheter",
-    "Drömmar",
-    "Egna minnen",
-    "Intresse",
+    "Övertygelser",
+    "Personlighet",
+    "Intressen och hobby",
+    "Drivkrafter",
+    "Behov",
+    "Erfarenheter",
+    "Relationer",
+    "Identitet",
+    "Känsloliv",
+    "Tankemönster",
+    "Beteenden",
+    "Drömmar och ambitioner",
+    "Livsåskådning",
+    "Förmågor",
 ]
 
 _AREA_KEYWORDS: Dict[str, List[str]] = {
@@ -53,15 +59,21 @@ _AREA_KEYWORDS: Dict[str, List[str]] = {
 }
 
 _DIMENSION_KEYWORDS: Dict[str, List[str]] = {
-    "Uppväxt": ["uppväxt", "växte upp", "barndom", "som barn", "när jag var liten", "hemma som barn"],
-    "Trauman": ["trauma", "trauman", "svek", "övergrepp", "kränkning", "chock", "rädsla", "panik", "sår", "förlust"],
-    "Värderingar": ["värdering", "värderingar", "viktigt för mig", "principer", "nordstjärna", "hedlighet", "frihet", "rättvisa"],
-    "Hobby": ["hobby", "intresse", "fritid", "spelar", "målar", "springer", "läser", "lagar mat", "musik", "fotograferar"],
-    "Styrkor": ["styrka", "styrkor", "bra på", "förmåga", "lyckas med", "talang", "skarp på"],
-    "Svagheter": ["svaghet", "svagheter", "dålig på", "svårt med", "fastnar", "låsning", "skjuter upp", "prokrastinerar", "undviker"],
-    "Drömmar": ["dröm", "drömmar", "längtar efter", "vision", "framtid", "en dag vill jag", "mål"],
-    "Egna minnen": ["minns", "minne", "minnen", "jag kommer ihåg", "en gång när", "tillfälle"],
-    "Intresse": ["intresse", "intressen", "nyfiken på", "vill lära mig", "utforska", "brinner för"],
+    "Värderingar": ["värdering", "värderingar", "viktigt i livet", "viktigt för mig", "principer", "nordstjärna", "hedlighet", "rättvisa"],
+    "Övertygelser": ["övertygelse", "övertygelser", "tror på", "tror om mig", "tror om världen", "trosföreställning", "antagande"],
+    "Personlighet": ["personlighet", "personlighetsdrag", "introvert", "extrovert", "temperament", "läggning", "natur"],
+    "Intressen och hobby": ["intresse", "intressen", "hobby", "hobbys", "fritid", "fascineras", "nyfiken på", "spelar", "målar", "musik", "läser"],
+    "Drivkrafter": ["drivkraft", "drivkrafter", "motiverar", "motivation", "driver mig", "får mig att agera", "eldar på"],
+    "Behov": ["behov", "behöver", "trygghet", "mening", "tillfredsställelse", "uppskattning", "frihet", "tillhörighet"],
+    "Erfarenheter": ["erfarenhet", "erfarenheter", "minne", "minnen", "uppväxt", "barndom", "trauma", "trauman", "händelse", "upplevelse", "upplevelser"],
+    "Relationer": ["relation", "relationer", "anknytning", "partner", "vän", "vänner", "familj", "kollega", "tillit", "närhet"],
+    "Identitet": ["identitet", "vem jag är", "ser på mig själv", "självbild", "roll", "självkänsla", "självförtroende"],
+    "Känsloliv": ["känsla", "känslor", "känsloliv", "rädd", "arg", "ledsen", "glad", "oro", "ångest", "tacksam"],
+    "Tankemönster": ["tankemönster", "tänker", "tolkar", "bearbetar", "ältar", "grubblar", "överanalyserar", "perspektiv"],
+    "Beteenden": ["beteende", "beteenden", "agerar", "reagerar", "vana", "vanor", "gör när", "fastnar"],
+    "Drömmar och ambitioner": ["dröm", "drömmar", "ambition", "ambitioner", "strävar", "uppnå", "vision", "framtid", "mål"],
+    "Livsåskådning": ["livsåskådning", "existens", "livet", "meningen med livet", "plats i världen", "andlighet", "tro"],
+    "Förmågor": ["förmåga", "förmågor", "styrka", "styrkor", "kunskap", "kunskaper", "färdighet", "färdigheter", "bra på", "talang", "utvecklingspotential"],
 }
 
 _LOCK_KEYWORDS: List[str] = [

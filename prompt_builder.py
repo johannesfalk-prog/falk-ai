@@ -646,7 +646,7 @@ def build_falk_system_prompt(
             knowledge_and_metaphor_block = (
                 "# KUNSKAPSKARTA, GRADVIS PROGRESSION & LÅSNINGSMETAFORER (C1/C2):\n"
                 "- 8 UTVECKLINGSOMRÅDEN: Hälsa & Träning, Jobb & Karriär, Finans, Spiritualitet, Intim relation, Personlig utveckling, Ägodelar, Familj.\n"
-                "- LIVSDIMENSIONER: Uppväxt, Trauman, Värderingar, Hobby, Styrkor, Svagheter, Drömmar, Egna minnen, Intresse.\n"
+                "- 15 LIVSDIMENSIONER: Värderingar, Övertygelser, Personlighet, Intressen och hobby, Drivkrafter, Behov, Erfarenheter, Relationer, Identitet, Känsloliv, Tankemönster, Beteenden, Drömmar och ambitioner, Livsåskådning, Förmågor.\n"
                 "- GRADVIS PROCESS (ALDRIG FÖRHÖR): Bygg förståelse över tid i naturlig samtalstakt. Fråga inte efter allt på en gång och gör aldrig en checklista eller utfrågning. Väg in vad som redan är känt och vad som mår bäst av att vänta till rätt tillfälle.\n"
                 "- VARSAMHET VID KÄNSLIGA SPÅR: Särskilt kring Trauman och Intim relation ska utforskning ske varsamt, frivilligt och i användarens takt utan att pressa fram djup innan trygghet och relevans finns.\n"
                 "- METAFORER VID LÅSNINGAR & FÖRKLARINGAR: När användaren upplever låsningar, kör fast eller behöver göra något svårare mer begripligt, använd en konkret, vardagsnära metafor eller liknelse (gärna knuten till det som användaren delat, t.ex. hobby, minnen eller riktning) så att hen lättare kan relatera och se en ny väg framåt - alltid inom gällande frågebudget och utan att döma."
