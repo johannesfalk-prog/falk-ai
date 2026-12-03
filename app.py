@@ -657,6 +657,30 @@ def _build_active_compass_goal_loop(uid: str, focus_sliders: Dict[str, int]):
     except Exception as e:
         logging.warning(f"Kunde inte läsa compass_scores för effektloop ({uid}): {e}")
 
+    active_followup_notes: List[str] = []
+    if supabase and uid:
+        try:
+            rres = (
+                supabase.table("user_reminders")
+                .select("content, remind_at, reminder_at, is_active")
+                .eq("user_id", uid)
+                .order("created_at", desc=True)
+                .limit(3)
+                .execute()
+            )
+            for rem in (rres.data or []):
+                if rem.get("is_active") is False:
+                    continue
+                r_txt = str(rem.get("content") or "").strip()
+                r_due = str(rem.get("remind_at") or rem.get("reminder_at") or "").strip()
+                if r_txt:
+                    active_followup_notes.append(f"{r_txt} ({r_due[:16]})" if r_due else r_txt)
+        except Exception as e:
+            logging.warning(f"Kunde inte läsa user_reminders för effektloop ({uid}): {e}")
+
+    if active_followup_notes:
+        loop_items.append(f"[Effektloop Uppföljning] Aktiva påminnelser/steg: {'; '.join(active_followup_notes[:2])}.")
+
     if focus_note and (goal_titles or latest_chapter_title):
         anchor_txt = ", ".join(x for x in (goal_titles[:1] + ([latest_chapter_title] if latest_chapter_title else [])) if x)
         loop_items.append(f"[Effektloop Fokus & Uppföljning] {focus_note} kopplat till aktivt spår: {anchor_txt}.")
@@ -1652,14 +1676,28 @@ def handle_goals():
         except (ValueError, TypeError):
             progress = 0
         status = str(data.get("status") or ("completed" if progress >= 100 else "active")).strip()
-        res = supabase.table("user_goals").insert({
+        base_insert: Dict[str, Any] = {
             "user_id": auth_uid,
             "title": title,
             "area": area,
             "progress": progress,
             "status": status,
-        }).execute()
-        return jsonify({"status": "success", "goal": res.data[0] if res.data else {}}), 201
+        }
+        optional_fields: Dict[str, Any] = {}
+        for opt_key in ("micro_step", "source_insight_id", "followup_due", "followup_status"):
+            if opt_key in data and data.get(opt_key) not in (None, ""):
+                optional_fields[opt_key] = str(data.get(opt_key)).strip()
+        try:
+            res = supabase.table("user_goals").insert({**base_insert, **optional_fields}).execute()
+        except Exception as e:
+            if not optional_fields:
+                raise
+            logging.warning(f"Insert i user_goals med loop-fält misslyckades ({e}), fallback till basfält")
+            res = supabase.table("user_goals").insert(base_insert).execute()
+        saved_goal = dict(res.data[0]) if res.data else dict(base_insert)
+        for k, v in optional_fields.items():
+            saved_goal.setdefault(k, v)
+        return jsonify({"status": "success", "goal": saved_goal}), 201
 
     if request.method == "PATCH":
         data = request.get_json(silent=True) or {}
@@ -1667,12 +1705,36 @@ def handle_goals():
         if not goal_id:
             return jsonify({"status": "error", "message": "id saknas."}), 400
         updates: Dict[str, Any] = {}
+        next_prog: Optional[int] = None
         if "progress" in data:
-            updates["progress"] = max(0, min(100, int(data["progress"])))
+            try:
+                next_prog = max(0, min(100, int(data["progress"])))
+            except (ValueError, TypeError):
+                next_prog = 0
+            updates["progress"] = next_prog
         if "title" in data:
             updates["title"] = str(data["title"]).strip()
-        res = supabase.table("user_goals").update(updates).eq("id", goal_id).eq("user_id", auth_uid).execute()
-        return jsonify({"status": "success", "goal": res.data[0] if res.data else {}}), 200
+        if "status" in data and data.get("status"):
+            updates["status"] = str(data["status"]).strip()
+        elif next_prog is not None:
+            updates["status"] = "completed" if next_prog >= 100 else "active"
+
+        opt_updates: Dict[str, Any] = {}
+        for opt_key in ("micro_step", "followup_due", "followup_status"):
+            if opt_key in data:
+                opt_updates[opt_key] = data.get(opt_key)
+
+        try:
+            res = supabase.table("user_goals").update({**updates, **opt_updates}).eq("id", goal_id).eq("user_id", auth_uid).execute()
+        except Exception as e:
+            if not opt_updates:
+                raise
+            logging.warning(f"PATCH i user_goals med loop-fält misslyckades ({e}), fallback till basfält")
+            res = supabase.table("user_goals").update(updates).eq("id", goal_id).eq("user_id", auth_uid).execute()
+        patched_goal = dict(res.data[0]) if res.data else {"id": goal_id, **updates}
+        for k, v in opt_updates.items():
+            patched_goal.setdefault(k, v)
+        return jsonify({"status": "success", "goal": patched_goal}), 200
 
     if request.method == "DELETE":
         goal_id = request.args.get("id") or (request.get_json(silent=True) or {}).get("id")
@@ -2797,6 +2859,20 @@ def _build_wayjs_action_recommendations(stats_payload: dict) -> list[dict]:
             "recommended_action": "Jämför tidsseriedata mot eventuella release- eller flödesändringar och följ upp med riktade insatser.",
         })
 
+    goals_period = int(goals.get("goals_period") or 0)
+    insights_period = int(insights.get("insights_period") or 0)
+    calibrations_period = int(calibrations.get("calibrations_period") or 0)
+
+    if active_curr >= 5 and (goals_period + calibrations_period) == 0:
+        recs.append({
+            "id": "loop_followup_activation",
+            "area": "A1 & A4 - Effektloop & Uppföljning",
+            "priority": "medel",
+            "title": "Förstärk övergången från insikt till aktivt mål och kalibrering",
+            "observation": f"{active_curr} aktiva användare under perioden men 0 nya mål eller kalibreringar registrerade.",
+            "recommended_action": "Lyft fram små nästa steg direkt kopplade till sparade insikter och uppmuntra till snabb uppföljningskalibrering.",
+        })
+
     if not recs:
         recs.append({
             "id": "steady_baseline",
@@ -2897,11 +2973,21 @@ def api_wayjs_leadership():
             except Exception as e:
                 logging.warning(f"Kunde inte slå upp meddelandetext i messages: {e}")
 
+    k_min = 5
+    a1_stats = stats_payload.get("a1_value_and_utility") or {}
+    fb_stats = a1_stats.get("feedback") or {}
+    cohort_size = max(
+        int(a1_stats.get("active_users_period") or 0),
+        int(fb_stats.get("positive_feedback") or 0) + int(fb_stats.get("negative_feedback") or 0),
+        len(raw_feedback),
+    )
+    k_anonymity_met = cohort_size >= k_min
+
     recent_feedback_logs = []
     try:
         recent_logs_res = (
             supabase.table("falk_system_logs")
-            .select("user_id,details,created_at")
+            .select("details,created_at")
             .eq("event_type", "user_feedback")
             .order("created_at", desc=True)
             .limit(100)
@@ -2911,27 +2997,12 @@ def api_wayjs_leadership():
     except Exception as e_recent_logs:
         logging.warning(f"Kunde inte läsa feedbackloggar för opt-out-kontroll: {e_recent_logs}")
 
-    recent_feedback_logs = []
-    try:
-        recent_logs_res = (
-            supabase.table("falk_system_logs")
-                .select("user_id,details,created_at")
-                .eq("event_type", "user_feedback")
-                .order("created_at", desc=True)
-                .limit(100)
-                .execute()
-            )
-        recent_feedback_logs = recent_logs_res.data or []
-    except Exception as e_recent_logs:
-        logging.warning(f"Kunde inte läsa feedbackloggar för opt-out-kontroll: {e_recent_logs}")
-
     for item in raw_feedback:
         if not isinstance(item, dict):
             continue
-        enriched = dict(item)
+        enriched = {k: v for k, v in item.items() if k != "user_id"}
         mid = str(enriched.get("message_id") or "").strip()
         fb_txt = str(enriched.get("feedback_text") or enriched.get("comment") or "").strip()
-        fb_uid = str(enriched.get("user_id") or "").strip()
 
         explicit_opt_out = (
             enriched.get("context_mode") == "excluded"
@@ -2940,19 +3011,17 @@ def api_wayjs_leadership():
         )
 
         matched_excerpt = ""
-        if not explicit_opt_out:
+        if not explicit_opt_out and k_anonymity_met:
             for lrow in recent_feedback_logs:
                 if not isinstance(lrow, dict):
                     continue
                 ldet = lrow.get("details") if isinstance(lrow.get("details"), dict) else {}
-                luid = str(lrow.get("user_id") or "").strip()
                 lmid = str(ldet.get("message_id") or "").strip()
                 ltxt = str(ldet.get("feedback_text") or "").strip()
                 lexc = str(ldet.get("message_excerpt") or "").strip()
 
-                same_user = (not fb_uid or not luid or fb_uid == luid)
-                same_msg = bool(mid and lmid and mid == lmid and same_user)
-                same_text = bool(fb_txt and ltxt == fb_txt and same_user)
+                same_msg = bool(mid and lmid and mid == lmid)
+                same_text = bool(fb_txt and ltxt == fb_txt)
 
                 if same_msg or same_text:
                     if ldet.get("include_context") is False:
@@ -2965,6 +3034,9 @@ def api_wayjs_leadership():
         if explicit_opt_out:
             enriched["message_excerpt"] = ""
             enriched["context_mode"] = "excluded"
+        elif not k_anonymity_met:
+            enriched["message_excerpt"] = ""
+            enriched["context_mode"] = "k_anonymity_suppressed"
         else:
             if not enriched.get("message_excerpt") and matched_excerpt:
                 enriched["message_excerpt"] = matched_excerpt
@@ -2977,6 +3049,18 @@ def api_wayjs_leadership():
         "stats": stats_payload,
         "recommendations": recommendations,
         "recent_text_feedback": recent_text_feedback,
+        "loop_summary": {
+            "active_users_period": int(a1_stats.get("active_users_period") or 0),
+            "returning_users_period": int(a1_stats.get("returning_users_period") or 0),
+            "goals_period": int((a1_stats.get("goals") or {}).get("goals_period") or 0),
+            "insights_period": int((a1_stats.get("insights") or {}).get("insights_period") or 0),
+            "calibrations_period": int((a1_stats.get("calibrations") or {}).get("calibrations_period") or 0),
+        },
+        "privacy": {
+            "k_min": k_min,
+            "cohort_size": cohort_size,
+            "k_anonymity_met": k_anonymity_met,
+        },
     }), 200
 
 
