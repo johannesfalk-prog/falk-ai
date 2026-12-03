@@ -460,17 +460,17 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
     # 1. Kommande/aktiva påminnelser (Playbook 15.15)
     try:
         rem_res = (
-            supabase.table("falk_reminders")
-            .select("title, description, frequency, next_trigger_at")
+            supabase.table("user_reminders")
+            .select("*")
             .eq("user_id", uid)
-            .order("next_trigger_at", desc=False)
+            .order("created_at", desc=True)
             .limit(3)
             .execute()
         )
         for r in (rem_res.data or [])[:2]:
-            title = (r.get("title") or "").strip()
-            desc = (r.get("description") or "").strip()
-            when = _fmt_date(r.get("next_trigger_at"))
+            title = (r.get("title") or r.get("reminder_text") or r.get("content") or "").strip()
+            desc = (r.get("description") or r.get("notes") or "").strip()
+            when = _fmt_date(r.get("next_trigger_at") or r.get("due_at") or r.get("created_at"))
             freq = (r.get("frequency") or "").strip()
             if title:
                 meta = ", ".join(p for p in [when, freq] if p)
@@ -478,13 +478,13 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
                 detail = f" – {desc}" if desc else ""
                 reminders_ctx.append(f"{prefix} {title}{detail}")
     except Exception as e:
-        logging.warning(f"Kunde inte hämta falk_reminders: {e}")
+        logging.warning(f"Kunde inte hämta user_reminders: {e}")
 
     # 2. Aktiva mål (Playbook 10.13 Målbibliotek)
     try:
         goal_res = (
-            supabase.table("falk_goals")
-            .select("title, description, area, progress, target_date")
+            supabase.table("user_goals")
+            .select("*")
             .eq("user_id", uid)
             .limit(5)
             .execute()
@@ -494,49 +494,54 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
             if (g.get("progress") is None or int(g.get("progress") or 0) < 100)
         ]
         for g in active_goals[:2]:
-            title = (g.get("title") or "").strip()
-            area = (g.get("area") or "").strip()
+            title = (g.get("title") or g.get("goal_title") or g.get("name") or "").strip()
+            area = (g.get("area") or g.get("category") or "").strip()
             prog = g.get("progress")
-            target = _fmt_date(g.get("target_date"))
+            target = _fmt_date(g.get("target_date") or g.get("due_date"))
             if title:
                 meta_parts = [p for p in [area, f"{prog}%" if prog is not None else "", f"mål {target}" if target else ""] if p]
                 meta = f" ({', '.join(meta_parts)})" if meta_parts else ""
                 goals_ctx.append(f"[Aktivt mål] {title}{meta}")
     except Exception as e:
-        logging.warning(f"Kunde inte hämta falk_goals: {e}")
+        logging.warning(f"Kunde inte hämta user_goals: {e}")
 
     # 3. Långtidsminnen, återkommande mönster & framsteg (Falk Bible 7.3, 7.6 & Playbook 10.5, 10.11)
     try:
         mem_res = (
             supabase.table("falk_memory")
-            .select("memory_type, content, importance, created_at")
+            .select("category, content, created_at")
             .eq("user_id", uid)
-            .order("importance", desc=True)
             .order("created_at", desc=True)
             .limit(8)
             .execute()
         )
         type_meta = {
+            "monster": ("Återkommande mönster", 0),
             "pattern": ("Återkommande mönster", 0),
+            "riktning": ("Riktning", 1),
             "north_star": ("Nordstjärna/Riktning", 1),
             "direction": ("Riktning", 1),
+            "varderingar": ("Värdering", 1),
             "value": ("Värdering", 1),
+            "framsteg": ("Framsteg/Mod", 2),
             "progress": ("Framsteg/Mod", 2),
             "milestone": ("Milstolpe", 2),
+            "beslut": ("Beslut", 3),
             "decision": ("Beslut", 3),
+            "insikt": ("Insikt", 3),
             "lesson": ("Lärdom", 4),
             "habit": ("Vana", 4),
+            "utveckling": ("Utveckling", 4),
             "preference": ("Preferens", 5),
         }
         raw_mems = [m for m in (mem_res.data or []) if (m.get("content") or "").strip()]
         raw_mems.sort(
             key=lambda m: (
-                type_meta.get(str(m.get("memory_type") or "").lower(), ("Minne", 6))[1],
-                -(int(m.get("importance") or 0)),
+                type_meta.get(str(m.get("category") or "").lower(), ("Minne", 6))[1],
             )
         )
         for m in raw_mems[:4]:
-            mtype = str(m.get("memory_type") or "").lower()
+            mtype = str(m.get("category") or "").lower()
             label, _ = type_meta.get(mtype, ("Minne", 6))
             dt = _fmt_date(m.get("created_at"))
             header = f"[{label} · {dt}]" if dt else f"[{label}]"
@@ -548,7 +553,7 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
     try:
         j_res = (
             supabase.table("falk_compass_journal")
-            .select("chapter_number, chapter_title, summary, key_themes, created_at")
+            .select("chapter_number, chapter_title, summary, created_at")
             .eq("user_id", uid)
             .order("chapter_number", desc=True)
             .limit(2)
@@ -559,19 +564,17 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
             title = (ch.get("chapter_title") or "").strip()
             summary = (ch.get("summary") or "").strip()
             dt = _fmt_date(ch.get("created_at"))
-            themes = ch.get("key_themes") or []
-            theme_str = f" (Teman: {', '.join(str(t) for t in themes[:4])})" if themes else ""
             if summary or title:
                 dt_part = f" · {dt}" if dt else ""
-                journal_ctx.append(f"[Livsboken Kap {num}{dt_part}: {title}] {summary}{theme_str}")
+                journal_ctx.append(f"[Livsboken Kap {num}{dt_part}: {title}] {summary}")
     except Exception as e:
         logging.warning(f"Kunde inte hämta falk_compass_journal: {e}")
 
     # 5. Senaste insikter (Playbook 10.12 Insiktsbibliotek)
     try:
         ins_res = (
-            supabase.table("falk_insights")
-            .select("title, content, category, created_at")
+            supabase.table("user_insights")
+            .select("*")
             .eq("user_id", uid)
             .order("created_at", desc=True)
             .limit(2)
@@ -579,7 +582,7 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
         )
         for ins in (ins_res.data or []):
             title = (ins.get("title") or "").strip()
-            content = (ins.get("content") or "").strip()
+            content = (ins.get("content") or ins.get("insight") or ins.get("summary") or "").strip()
             cat = (ins.get("category") or "").strip()
             dt = _fmt_date(ins.get("created_at"))
             meta = " · ".join(p for p in [dt, cat] if p)
@@ -588,13 +591,13 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
             if body:
                 insights_ctx.append(f"{prefix} {body}")
     except Exception as e:
-        logging.warning(f"Kunde inte hämta falk_insights: {e}")
+        logging.warning(f"Kunde inte hämta user_insights: {e}")
 
     # 6. Kompassen över tid – senaste mätning + progression mot föregående (Falk Bible 7.5 & Playbook 10.10)
     try:
         sc_res = (
             supabase.table("compass_scores")
-            .select("riktning, balans, handling, reflektion, overall_index, created_at")
+            .select("*")
             .eq("user_id", uid)
             .order("created_at", desc=True)
             .limit(2)
@@ -604,25 +607,48 @@ def _fetch_user_continuity(uid: str) -> Tuple[List[str], Optional[str]]:
         if rows:
             curr = rows[0]
             curr_dt = _fmt_date(curr.get("created_at"))
+            scores_obj = curr.get("scores") if isinstance(curr.get("scores"), dict) else {}
+            def _metric(row_dict: dict, *keys: str):
+                for k in keys:
+                    if row_dict.get(k) is not None:
+                        return row_dict.get(k)
+                    if scores_obj and scores_obj.get(k) is not None:
+                        return scores_obj.get(k)
+                return None
+
+            r_val = _metric(curr, "riktning", "direction")
+            b_val = _metric(curr, "balans", "balance")
+            h_val = _metric(curr, "handling", "action")
+            rf_val = _metric(curr, "reflektion", "reflection")
             base_line = (
                 f"Senaste kompasskalibrering ({curr_dt or 'aktuell'}): "
                 f"Helhetsindex {curr.get('overall_index')}/100 "
-                f"(Riktning: {curr.get('riktning')}, Balans: {curr.get('balans')}, "
-                f"Handling: {curr.get('handling')}, Reflektion: {curr.get('reflektion')})."
+                f"(Riktning: {r_val}, Balans: {b_val}, "
+                f"Handling: {h_val}, Reflektion: {rf_val})."
             )
             if len(rows) >= 2:
                 prev = rows[1]
                 prev_dt = _fmt_date(prev.get("created_at"))
-                def _d(k: str) -> str:
+                prev_scores = prev.get("scores") if isinstance(prev.get("scores"), dict) else {}
+                def _d(k: str, *alt_keys: str) -> str:
                     try:
-                        diff = int(round(float(curr.get(k) or 0) - float(prev.get(k) or 0)))
+                        c_raw = _metric(curr, k, *alt_keys)
+                        p_raw = None
+                        for candidate in (k, *alt_keys):
+                            if prev.get(candidate) is not None:
+                                p_raw = prev.get(candidate)
+                                break
+                            if prev_scores and prev_scores.get(candidate) is not None:
+                                p_raw = prev_scores.get(candidate)
+                                break
+                        diff = int(round(float(c_raw or 0) - float(p_raw or 0)))
                         return f"{diff:+d}"
                     except Exception:
                         return "0"
                 delta_line = (
                     f" Utveckling sedan {prev_dt or 'föregående mätning'}: "
-                    f"Helhet {_d('overall_index')}, Riktning {_d('riktning')}, "
-                    f"Balans {_d('balans')}, Handling {_d('handling')}, Reflektion {_d('reflektion')}."
+                    f"Helhet {_d('overall_index')}, Riktning {_d('riktning', 'direction')}, "
+                    f"Balans {_d('balans', 'balance')}, Handling {_d('handling', 'action')}, Reflektion {_d('reflektion', 'reflection')}."
                 )
                 compass_summary = base_line + delta_line
             else:
