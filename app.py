@@ -5187,6 +5187,33 @@ def _run_moderator_room_falk_turn(
         else "Syntetisera parternas enskilda incheckning."
     )
     latest_user_msg = convo[-1]["content"] if convo and convo[-1]["role"] == "user" else default_prompt_msg
+    rel_context_raw = str(room.get("context") or "couple").strip().lower()
+    rel_context_type = "team" if any(k in rel_context_raw for k in ("team", "org", "b2b", "work", "ledn")) else "couple"
+    try:
+        from safety_guardrails import evaluate_relational_moderation_safety as _eval_rel_safety
+    except Exception:
+        _eval_rel_safety = None
+    if callable(_eval_rel_safety):
+        rel_eval = _eval_rel_safety(latest_user_msg, context_type=rel_context_type)
+        if isinstance(rel_eval, dict) and rel_eval.get("block_shared_moderation"):
+            pause_msg = (
+                "Samtalet pausas i gemensamt modereringsläge på grund av signaler om hot, tvång eller otrygghet. "
+                "Fortsätt inte gemensam förhandling här – sök stöd hos professionell hjälp eller stödlinje (t.ex. 112 vid akut fara)."
+            )
+            room["moderation_paused"] = True
+            room["messages"].append({
+                "id": _mod_secrets.token_hex(6),
+                "role": "falk",
+                "speaker_name": "FALK",
+                "content": pause_msg,
+                "ts": int(time.time() * 1000),
+            })
+            room["moderator_meta"] = {
+                "moderation_paused": True,
+                "relational_safety": rel_eval,
+                "next_speaker": None,
+            }
+            return
     sys_prompt = build_falk_system_prompt(
         user_message=latest_user_msg,
         current_stage="EXPLORATION",
@@ -5245,6 +5272,8 @@ def _run_moderator_room_falk_turn(
         "content": clean_reply,
         "ts": int(time.time() * 1000),
     })
+    if 'rel_eval' in locals() and isinstance(rel_eval, dict):
+        meta["relational_safety"] = rel_eval
     room["moderator_meta"] = meta
 
 

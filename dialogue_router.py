@@ -511,10 +511,31 @@ def dialogue_turn():
                 session_working_summary = "\n".join(summary_lines)[:750]
 
                 raw_session_mode = data.get('session_mode')
+
+                from prompt_builder import diagnose_friction_and_decisions
+                from b2b_extensions import normalize_visibility, VALID_PARTICIPANT_ROLES
+                friction_diag = diagnose_friction_and_decisions(
+                    user_message=user_message,
+                    focus_sliders=focus_scores,
+                    active_stage=active_stage,
+                )
+                if friction_diag.get("primary_signal") and friction_diag["primary_signal"] != "exploratory_alignment":
+                    summary_lines.append(
+                        f"Friktion/beslut: {friction_diag['primary_signal']} -> fokus {friction_diag['primary_focus']}"
+                    )
+                    session_working_summary = "\n".join(summary_lines)[:750]
+
                 if isinstance(raw_session_mode, str) and raw_session_mode.strip():
                     resolved_session_mode = {'track': raw_session_mode.strip()}
                 elif isinstance(raw_session_mode, dict):
-                    resolved_session_mode = raw_session_mode
+                    resolved_session_mode = dict(raw_session_mode)
+                    raw_role = str(resolved_session_mode.get('role') or '').strip().lower()
+                    if raw_role in VALID_PARTICIPANT_ROLES:
+                        resolved_session_mode['role'] = raw_role
+                    resolved_session_mode['visibility'] = normalize_visibility(
+                        resolved_session_mode.get('visibility'),
+                        default='shared_agenda' if resolved_session_mode.get('track') == 'moderator' else 'private',
+                    )
                 else:
                     resolved_session_mode = None
 
@@ -601,6 +622,7 @@ def dialogue_turn():
             'stage': active_stage,
             'stage_num': resolved_num,
             'max_questions': max_questions,
+        'friction_diagnostic': locals().get('friction_diag'),
             'sources': locals().get('fetched_pubmed_sources', [])
         }), 200
 

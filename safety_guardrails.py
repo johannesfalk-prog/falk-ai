@@ -81,3 +81,39 @@ def evaluate_safety_and_crisis(message: str, is_guest: bool = True):
     if res.get("is_crisis"):
         return False, res.get("override_response", CRISIS_RESPONSE_SV), res
     return True, "", res
+
+
+def evaluate_relational_moderation_safety(
+    user_message: str,
+    context_type: str = "private",
+) -> dict:
+    """
+    Avgör om gemensam par- eller teammoderering måste spärras/pausas av trygghetsskäl.
+    Skyddar mot att våld, hot, tvång eller kränkningar hanteras i gemensam modererad dialog.
+    """
+    msg_lower = (user_message or "").lower().strip()
+    ctx = (context_type or "private").strip().lower()
+    coercion_or_abuse_terms = (
+        "slåss", "misshandlar", "våld", "hotar", "hot", "övergrepp",
+        "tvång", "tvingar", "rädd för", "kränker", "trakasserar", "förödmjukar",
+    )
+    has_crisis = any(kw in msg_lower for kw in CRISIS_KEYWORDS)
+    has_abuse_signal = any(term in msg_lower for term in coercion_or_abuse_terms)
+
+    if has_crisis or (ctx in ("couple", "partner", "relation", "b2b", "team", "ledning") and has_abuse_signal):
+        return {
+            "block_shared_moderation": True,
+            "reason": "safety_or_coercion_detected",
+            "guidance_response": CRISIS_RESPONSE_SV if has_crisis else (
+                "När trygghet, hot, tvång eller allvarlig kränkning finns med i bilden bör samtalet inte "
+                "ledas i gemensam modererad dialog. Prioritera din egen trygghet, sök stöd hos en trygg "
+                "person eller professionell instans (t.ex. 1177, Kvinnofridslinjen 020-50 50 50 eller HR/arbetsmiljöansvarig "
+                "där det är tryggt) innan ni går vidare."
+            ),
+        }
+
+    return {
+        "block_shared_moderation": False,
+        "reason": "clear",
+        "guidance_response": None,
+    }

@@ -271,6 +271,7 @@ def validate_response_against_gates(
             temperature=0.0,
         )
 
+        _record_gate_telemetry("llm_gate")
         res = json.loads(response.choices[0].message.content)
         raw_final = res.get("final_response") or proposed_response
         final_response, filter_flags = _enforce_falk_filter(

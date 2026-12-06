@@ -209,6 +209,40 @@ B2B_EXERCISE_CARDS: List[Dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 
 VALID_B2B_LEVELS = {"individ", "ledning", "foretag"}
+DEFAULT_B2B_K_MIN = 5
+VALID_PARTICIPANT_ROLES = {"partner_a", "partner_b", "individ", "team_member", "lead", "org"}
+VALID_VISIBILITY_LEVELS = {"private", "shared_agenda", "shared_agreement", "team_aggregated"}
+
+
+def normalize_visibility(raw_visibility: Optional[str], default: str = "private") -> str:
+    norm = str(raw_visibility or "").strip().lower()
+    return norm if norm in VALID_VISIBILITY_LEVELS else default
+
+
+def filter_records_by_visibility(
+    records: List[Dict[str, Any]],
+    allowed_visibilities: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    allowed = {
+        normalize_visibility(v, default="")
+        for v in (allowed_visibilities or ["team_aggregated", "shared_agreement"])
+        if normalize_visibility(v, default="")
+    }
+    sanitized: List[Dict[str, Any]] = []
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        vis = normalize_visibility(rec.get("visibility"), default="private")
+        if vis == "private" or (allowed and vis not in allowed):
+            continue
+        scores = rec.get("scores") if isinstance(rec.get("scores"), dict) else {}
+        clean_scores = {
+            k: float(v)
+            for k, v in scores.items()
+            if isinstance(k, str) and isinstance(v, (int, float))
+        }
+        sanitized.append({"visibility": vis, "scores": clean_scores})
+    return sanitized
 
 
 def get_b2b_compasses() -> List[Dict[str, Any]]:
@@ -238,18 +272,19 @@ def get_b2b_exercise_cards(category: Optional[str] = None) -> List[Dict[str, Any
 
 def aggregate_b2b_compass_data(
     records: List[Dict[str, Any]],
-    k_min: Optional[int] = None,
+    k_min: Optional[int] = DEFAULT_B2B_K_MIN,
 ) -> Dict[str, Any]:
     """
     Aggregerar B2B-kompassvärden på grupp-/lednings-/företagsnivå.
     Strippar ALL individidentifierande data (user_id, email, name, råtext) ovillkorligen.
     Om k_min anges (t.ex. 5) och antal respondenter < k_min döljs numeriska snitt.
     """
+    effective_k_min = DEFAULT_B2B_K_MIN if k_min is None else max(1, int(k_min))
     respondent_count = len(records)
-    if k_min is not None and respondent_count < k_min:
+    if respondent_count < effective_k_min:
         return {
             "respondent_count": respondent_count,
-            "k_min": k_min,
+            "k_min": effective_k_min,
             "k_suppressed": True,
             "compass_averages": {},
             "lowest_compass": None,
@@ -279,7 +314,7 @@ def aggregate_b2b_compass_data(
 
     return {
         "respondent_count": respondent_count,
-        "k_min": k_min,
+        "k_min": effective_k_min,
         "k_suppressed": False,
         "compass_averages": averages,
         "lowest_compass": lowest_compass,
@@ -382,7 +417,7 @@ def recommend_b2b_exercises(
 
 def build_b2b_prompt_layer(
     b2b_context: Optional[Dict[str, Any]] = None,
-    k_min: Optional[int] = None,
+    k_min: Optional[int] = DEFAULT_B2B_K_MIN,
 ) -> str:
     """
     Bygger ett modulärt B2B-kontextlager för FALK enligt Wayjs filosofi:

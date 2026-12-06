@@ -210,6 +210,61 @@ def _resolve_question_budget(
     return 2
 
 
+def diagnose_friction_and_decisions(
+    user_message: str = "",
+    focus_sliders: Optional[Dict[str, Any]] = None,
+    active_stage: str = "TRYGGHET",
+) -> Dict[str, Any]:
+    """
+    Diagnostiserar friktions- och beslutslåsningar och kopplar dem till de 5 fokusreglagen.
+    Returnerar en kompakt, icke-diagnostisk (icke-klinisk) samtalsram för promptlagret.
+    """
+    msg = (user_message or "").lower()
+    sliders: Dict[str, int] = {}
+    if isinstance(focus_sliders, dict):
+        for raw_k, raw_v in focus_sliders.items():
+            canon = FOCUS_KEY_ALIASES.get(str(raw_k or "").strip().lower())
+            if canon:
+                try:
+                    sliders[canon] = max(0, min(100, int(float(raw_v))))
+                except (ValueError, TypeError):
+                    sliders[canon] = 0
+
+    signals: List[str] = []
+    recommended_focus: List[str] = []
+
+    if any(w in msg for w in ("stressad", "överväldigad", "överbelastad", "hinner inte", "allt snurrar", "utmattad")):
+        signals.append("overload_or_tempo")
+        recommended_focus.append("stresshantering")
+
+    if any(w in msg for w in ("skuld", "alltid du", "aldrig du", "försvarar", "anklagar", "fel på")):
+        signals.append("position_vs_need")
+        recommended_focus.append("granssattning")
+
+    if any(w in msg for w in ("mandat", "vem bestämmer", "ansvar", "otydligt", "roll", "deleger")):
+        signals.append("unclear_mandate_or_ownership")
+        recommended_focus.append("sjalvfortroende")
+
+    if any(w in msg for w in ("fastnat", "vet inte hur", "tvekar", "osäker på vad jag ska välja", "valet", "beslut")):
+        signals.append("decision_friction")
+        recommended_focus.append("handlingskraft")
+
+    for k, v in sorted(sliders.items(), key=lambda item: item[1], reverse=True):
+        if v >= 50 and k not in recommended_focus:
+            recommended_focus.append(k)
+
+    primary_signal = signals[0] if signals else "exploratory_alignment"
+    primary_focus = recommended_focus[0] if recommended_focus else "motivation"
+
+    return {
+        "primary_signal": primary_signal,
+        "signals": signals,
+        "recommended_focus": recommended_focus[:2],
+        "primary_focus": primary_focus,
+        "stage": active_stage,
+    }
+
+
 def _build_focus_layer(focus_sliders: Optional[Dict[str, Any]]) -> str:
     if not focus_sliders or not isinstance(focus_sliders, dict):
         return ""
@@ -556,6 +611,16 @@ def build_falk_system_prompt(
     selected_models = select_mental_models(user_message, situation_key=situation_key)
     models_block = format_mental_models_prompt(selected_models)
     focus_block = _build_focus_layer(focus_sliders)
+    friction_diag = diagnose_friction_and_decisions(
+        user_message=user_message,
+        focus_sliders=focus_sliders,
+        active_stage=stage_key,
+    )
+    friction_note = (
+        f"\n\n[FRIKTIONS- & BESLUTSDIAGNOSTIK]\n"
+        f"- Läge: {friction_diag['primary_signal']} (fokusreglage-ankare: {friction_diag['primary_focus']})\n"
+        f"- Styrning: Översätt låsningar till underliggande behov, tydliga mandat och ett litet val/steg utan att avgöra åt användaren."
+    )
 
     # Dynamisk frågebudget (max 2 i lugnt normalläge; max 1 vid stress/kris/kort svar)
     question_budget = _resolve_question_budget(
@@ -731,7 +796,7 @@ def build_falk_system_prompt(
         f"{stage_block}\n\n"
         f"LAGER 3 – SITUATION PLAYBOOK:\n{situation_block}\n\n"
         f"LAGER 4 – MENTALA MODELLER:\n{models_block}"
-        f"{focus_block}"
+        f"{focus_block}{friction_note}"
         f"{user_identity_block}"
         f"{continuity_block}"
         f"{quality_layer}"
@@ -755,7 +820,7 @@ def build_falk_system_prompt(
         extra_layers.append(_session_layer)
 
     if extra_layers:
-        return f"{_base_prompt}\n\n" + "\n\n".join(extra_layers)
+        _base_prompt = f"{_base_prompt}\n\n" + "\n\n".join(extra_layers)
     if pubmed_sources:
         source_lines = []
         for idx, item in enumerate(pubmed_sources[:5], start=1):
