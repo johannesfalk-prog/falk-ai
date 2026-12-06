@@ -1126,6 +1126,9 @@ def handle_chat():
     )
 
     conversation_id = data.get("conversation_id")
+    edit_message_id = str(data.get("edit_message_id") or "").strip()
+    saved_user_msg_id = None
+    saved_falk_msg_id = None
     if supabase and not is_guest and auth_uid and not is_moderator_session:
         try:
             if not conversation_id:
@@ -1136,17 +1139,74 @@ def handle_chat():
                 if conv_res.data:
                     conversation_id = conv_res.data[0].get("id")
 
-            msg_rows = [
-                {"user_id": auth_uid, "sender": "user", "content": message},
-                {"user_id": auth_uid, "sender": "falk", "content": final_reply},
-            ]
-            if conversation_id:
-                msg_rows[0]["conversation_id"] = conversation_id
-                msg_rows[1]["conversation_id"] = conversation_id
+            if edit_message_id and conversation_id:
+                conv_msgs_res = (
+                    supabase.table("messages")
+                    .select("id, sender, content, created_at")
+                    .eq("conversation_id", str(conversation_id).strip())
+                    .eq("user_id", auth_uid)
+                    .order("created_at", desc=False)
+                    .execute()
+                )
+                ordered_msgs = sorted(
+                    conv_msgs_res.data or [],
+                    key=lambda m: (
+                        m.get("created_at") or "",
+                        0 if m.get("sender") == "user" else 1,
+                        str(m.get("id") or ""),
+                    ),
+                )
+                target_idx = next(
+                    (i for i, m in enumerate(ordered_msgs) if str(m.get("id")) == edit_message_id),
+                    None,
+                )
+                if target_idx is not None:
+                    target_row = ordered_msgs[target_idx]
+                    saved_user_msg_id = target_row.get("id")
+                    supabase.table("messages").update({
+                        "content": message,
+                    }).eq("id", saved_user_msg_id).eq("user_id", auth_uid).execute()
 
-            supabase.table("messages").insert(msg_rows).execute()
+                    after_rows = ordered_msgs[target_idx + 1:]
+                    for after_row in after_rows:
+                        after_id = after_row.get("id")
+                        if after_id:
+                            supabase.table("messages").delete().eq("id", after_id).eq("user_id", auth_uid).execute()
+
+                    falk_res = supabase.table("messages").insert({
+                        "user_id": auth_uid,
+                        "conversation_id": conversation_id,
+        "user_message_id": saved_user_msg_id,
+        "assistant_message_id": saved_falk_msg_id,
+                        "sender": "falk",
+                        "content": final_reply,
+                    }).execute()
+                    if falk_res.data:
+                        saved_falk_msg_id = falk_res.data[0].get("id")
+                else:
+                    msg_rows = [
+                        {"user_id": auth_uid, "sender": "user", "content": message, "conversation_id": conversation_id},
+                        {"user_id": auth_uid, "sender": "falk", "content": final_reply, "conversation_id": conversation_id},
+                    ]
+                    ins_res = supabase.table("messages").insert(msg_rows).execute()
+                    if ins_res.data and len(ins_res.data) >= 2:
+                        saved_user_msg_id = ins_res.data[0].get("id")
+                        saved_falk_msg_id = ins_res.data[1].get("id")
+            else:
+                msg_rows = [
+                    {"user_id": auth_uid, "sender": "user", "content": message},
+                    {"user_id": auth_uid, "sender": "falk", "content": final_reply},
+                ]
+                if conversation_id:
+                    msg_rows[0]["conversation_id"] = conversation_id
+                    msg_rows[1]["conversation_id"] = conversation_id
+
+                ins_res = supabase.table("messages").insert(msg_rows).execute()
+                if ins_res.data and len(ins_res.data) >= 2:
+                    saved_user_msg_id = ins_res.data[0].get("id")
+                    saved_falk_msg_id = ins_res.data[1].get("id")
         except Exception as e:
-            logging.error(f"Kunde inte spara meddelanden i Supabase: {e}")
+            logging.error(f"Kunde inte spara/uppdatera meddelanden i Supabase: {e}")
         _maybe_store_continuity_vector(auth_uid, conversation_id, message)
         _sync_journal_and_memory(auth_uid, conversation_id, message, final_reply, next_stage)
 
@@ -2283,6 +2343,286 @@ def handle_feedback():
     return jsonify({"status": "success", "message": "Feedback mottagen."}), 200
 
 
+
+def _sync_goal_progress_from_checklist(auth_uid: str, checklist_id: str) -> Optional[Dict[str, Any]]:
+    if not supabase or not auth_uid or not checklist_id:
+        return None
+    try:
+        chk_res = (
+            supabase.table("goal_checklists")
+            .select("id, goal_id, sync_goal_progress")
+            .eq("id", checklist_id)
+            .eq("user_id", auth_uid)
+            .limit(1)
+            .execute()
+        )
+        if not chk_res.data:
+            return None
+        chk = chk_res.data[0]
+        goal_id = chk.get("goal_id")
+        if not goal_id or chk.get("sync_goal_progress") is False:
+            return None
+        items_res = (
+            supabase.table("goal_checklist_items")
+            .select("id, is_completed")
+            .eq("checklist_id", checklist_id)
+            .eq("user_id", auth_uid)
+            .execute()
+        )
+        items = items_res.data or []
+        if not items:
+            return None
+        done_count = sum(1 for it in items if bool(it.get("is_completed")))
+        computed_prog = max(0, min(100, round((done_count / len(items)) * 100)))
+        next_status = "completed" if computed_prog >= 100 else "active"
+        upd_res = (
+            supabase.table("user_goals")
+            .update({"progress": computed_prog, "status": next_status})
+            .eq("id", goal_id)
+            .eq("user_id", auth_uid)
+            .execute()
+        )
+        if upd_res.data:
+            return upd_res.data[0]
+        return {"id": goal_id, "progress": computed_prog, "status": next_status}
+    except Exception as e:
+        logging.warning(f"Kunde inte synka målframsteg från checklista: {e}")
+        return None
+
+
+@app.route("/api/checklists", methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"])
+@app.route("/api/checklists/<checklist_id>", methods=["GET", "PATCH", "DELETE", "OPTIONS"])
+def handle_checklists(checklist_id: Optional[str] = None):
+    if request.method == "OPTIONS":
+        return "", 200
+
+    auth_uid, _, is_premium = _resolve_auth_user()
+    if not auth_uid or not supabase:
+        return jsonify({"status": "error", "code": "AUTH_REQUIRED", "message": "Inloggning krävs."}), 401
+    if not is_premium:
+        return jsonify({"status": "error", "code": "PREMIUM_REQUIRED", "message": "Checklistor kräver FALK Premium."}), 403
+
+    try:
+        if request.method == "GET":
+            q = supabase.table("goal_checklists").select("*").eq("user_id", auth_uid)
+            if checklist_id:
+                q = q.eq("id", checklist_id)
+            c_res = q.order("sort_order", desc=False).order("created_at", desc=False).execute()
+            checklists = c_res.data or []
+            c_ids = [str(c.get("id")) for c in checklists if c.get("id")]
+            items_by_checklist: Dict[str, List[Dict[str, Any]]] = {cid: [] for cid in c_ids}
+            if c_ids:
+                i_res = (
+                    supabase.table("goal_checklist_items")
+                    .select("*")
+                    .eq("user_id", auth_uid)
+                    .in_("checklist_id", c_ids)
+                    .order("sort_order", desc=False)
+                    .order("created_at", desc=False)
+                    .execute()
+                )
+                for it in (i_res.data or []):
+                    cid = str(it.get("checklist_id") or "")
+                    if cid in items_by_checklist:
+                        items_by_checklist[cid].append(it)
+            enriched = []
+            for c in checklists:
+                cid = str(c.get("id") or "")
+                c_items = items_by_checklist.get(cid, [])
+                done_cnt = sum(1 for x in c_items if bool(x.get("is_completed")))
+                pct = round((done_cnt / len(c_items)) * 100) if c_items else 0
+                enriched.append({
+                    **c,
+                    "items": c_items,
+                    "completed_count": done_cnt,
+                    "total_count": len(c_items),
+                    "completion_percent": pct,
+                })
+            return jsonify({"status": "success", "checklists": enriched}), 200
+
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            title = str(data.get("title") or "Ny checklista").strip()
+            if not title:
+                return jsonify({"status": "error", "message": "Titel saknas."}), 400
+            goal_id = str(data.get("goal_id") or "").strip() or None
+            area = str(data.get("area") or "Personlig utveckling").strip()
+            sync_goal_progress = bool(data.get("sync_goal_progress", True))
+            sort_order = int(data.get("sort_order") or 0)
+            row = {
+                "user_id": auth_uid,
+                "goal_id": goal_id,
+                "title": title,
+                "area": area,
+                "sync_goal_progress": sync_goal_progress,
+                "sort_order": sort_order,
+            }
+            res = supabase.table("goal_checklists").insert(row).execute()
+            created = res.data[0] if res.data else row
+            initial_items = data.get("items") if isinstance(data.get("items"), list) else []
+            created_items = []
+            for idx, raw_item in enumerate(initial_items):
+                item_title = str(raw_item.get("title") if isinstance(raw_item, dict) else raw_item or "").strip()
+                if not item_title:
+                    continue
+                item_row = {
+                    "checklist_id": created.get("id"),
+                    "user_id": auth_uid,
+                    "title": item_title,
+                    "note": str(raw_item.get("note") or "").strip() if isinstance(raw_item, dict) else None,
+                    "due_label": str(raw_item.get("due_label") or "").strip() if isinstance(raw_item, dict) else None,
+                    "is_completed": bool(raw_item.get("is_completed", False)) if isinstance(raw_item, dict) else False,
+                    "sort_order": idx,
+                }
+                ir = supabase.table("goal_checklist_items").insert(item_row).execute()
+                if ir.data:
+                    created_items.append(ir.data[0])
+            synced_goal = _sync_goal_progress_from_checklist(auth_uid, str(created.get("id") or ""))
+            return jsonify({
+                "status": "success",
+                "checklist": {**created, "items": created_items},
+                "synced_goal": synced_goal,
+            }), 201
+
+        if request.method == "PATCH":
+            data = request.get_json(silent=True) or {}
+            target_id = checklist_id or data.get("id")
+            if not target_id:
+                return jsonify({"status": "error", "message": "id saknas."}), 400
+            updates: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc).isoformat()}
+            if "title" in data and str(data.get("title") or "").strip():
+                updates["title"] = str(data["title"]).strip()
+            if "area" in data and str(data.get("area") or "").strip():
+                updates["area"] = str(data["area"]).strip()
+            if "goal_id" in data:
+                updates["goal_id"] = str(data["goal_id"] or "").strip() or None
+            if "sync_goal_progress" in data:
+                updates["sync_goal_progress"] = bool(data["sync_goal_progress"])
+            if "sort_order" in data:
+                updates["sort_order"] = int(data["sort_order"])
+            res = supabase.table("goal_checklists").update(updates).eq("id", target_id).eq("user_id", auth_uid).execute()
+            synced_goal = _sync_goal_progress_from_checklist(auth_uid, str(target_id))
+            return jsonify({
+                "status": "success",
+                "checklist": res.data[0] if res.data else {"id": target_id, **updates},
+                "synced_goal": synced_goal,
+            }), 200
+
+        if request.method == "DELETE":
+            target_id = checklist_id or request.args.get("id") or (request.get_json(silent=True) or {}).get("id")
+            if not target_id:
+                return jsonify({"status": "error", "message": "id saknas."}), 400
+            supabase.table("goal_checklist_items").delete().eq("checklist_id", target_id).eq("user_id", auth_uid).execute()
+            supabase.table("goal_checklists").delete().eq("id", target_id).eq("user_id", auth_uid).execute()
+            return jsonify({"status": "success"}), 200
+    except Exception as e:
+        logging.error(f"Fel i /api/checklists: {e}")
+        return jsonify({"status": "error", "message": f"Kunde inte hantera checklista: {str(e)}"}), 500
+
+
+@app.route("/api/checklists/items", methods=["POST", "PATCH", "DELETE", "OPTIONS"])
+@app.route("/api/checklists/items/<item_id>", methods=["PATCH", "DELETE", "OPTIONS"])
+def handle_checklist_items(item_id: Optional[str] = None):
+    if request.method == "OPTIONS":
+        return "", 200
+
+    auth_uid, _, is_premium = _resolve_auth_user()
+    if not auth_uid or not supabase:
+        return jsonify({"status": "error", "code": "AUTH_REQUIRED", "message": "Inloggning krävs."}), 401
+    if not is_premium:
+        return jsonify({"status": "error", "code": "PREMIUM_REQUIRED", "message": "Checklistor kräver FALK Premium."}), 403
+
+    try:
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            checklist_id = str(data.get("checklist_id") or "").strip()
+            title = str(data.get("title") or "").strip()
+            if not checklist_id or not title:
+                return jsonify({"status": "error", "message": "checklist_id och title krävs."}), 400
+            chk_verify = (
+                supabase.table("goal_checklists")
+                .select("id")
+                .eq("id", checklist_id)
+                .eq("user_id", auth_uid)
+                .limit(1)
+                .execute()
+            )
+            if not chk_verify.data:
+                return jsonify({"status": "error", "message": "Checklista hittades inte."}), 404
+            row = {
+                "checklist_id": checklist_id,
+                "user_id": auth_uid,
+                "title": title,
+                "note": str(data.get("note") or "").strip() or None,
+                "due_label": str(data.get("due_label") or "").strip() or None,
+                "is_completed": bool(data.get("is_completed", False)),
+                "completed_at": datetime.now(timezone.utc).isoformat() if bool(data.get("is_completed", False)) else None,
+                "sort_order": int(data.get("sort_order") or 0),
+            }
+            res = supabase.table("goal_checklist_items").insert(row).execute()
+            created_item = res.data[0] if res.data else row
+            synced_goal = _sync_goal_progress_from_checklist(auth_uid, checklist_id)
+            return jsonify({"status": "success", "item": created_item, "synced_goal": synced_goal}), 201
+
+        if request.method == "PATCH":
+            data = request.get_json(silent=True) or {}
+            target_item_id = item_id or data.get("id")
+            if not target_item_id:
+                return jsonify({"status": "error", "message": "id saknas."}), 400
+            existing_res = (
+                supabase.table("goal_checklist_items")
+                .select("*")
+                .eq("id", target_item_id)
+                .eq("user_id", auth_uid)
+                .limit(1)
+                .execute()
+            )
+            if not existing_res.data:
+                return jsonify({"status": "error", "message": "Punkt hittades inte."}), 404
+            existing_item = existing_res.data[0]
+            checklist_id = str(existing_item.get("checklist_id") or "")
+            updates: Dict[str, Any] = {}
+            if "title" in data and str(data.get("title") or "").strip():
+                updates["title"] = str(data["title"]).strip()
+            if "note" in data:
+                updates["note"] = str(data.get("note") or "").strip() or None
+            if "due_label" in data:
+                updates["due_label"] = str(data.get("due_label") or "").strip() or None
+            if "sort_order" in data:
+                updates["sort_order"] = int(data["sort_order"])
+            if "is_completed" in data:
+                done_flag = bool(data["is_completed"])
+                updates["is_completed"] = done_flag
+                updates["completed_at"] = datetime.now(timezone.utc).isoformat() if done_flag else None
+            res = supabase.table("goal_checklist_items").update(updates).eq("id", target_item_id).eq("user_id", auth_uid).execute()
+            synced_goal = _sync_goal_progress_from_checklist(auth_uid, checklist_id)
+            return jsonify({
+                "status": "success",
+                "item": res.data[0] if res.data else {**existing_item, **updates},
+                "synced_goal": synced_goal,
+            }), 200
+
+        if request.method == "DELETE":
+            target_item_id = item_id or request.args.get("id") or (request.get_json(silent=True) or {}).get("id")
+            if not target_item_id:
+                return jsonify({"status": "error", "message": "id saknas."}), 400
+            existing_res = (
+                supabase.table("goal_checklist_items")
+                .select("id, checklist_id")
+                .eq("id", target_item_id)
+                .eq("user_id", auth_uid)
+                .limit(1)
+                .execute()
+            )
+            checklist_id = str((existing_res.data[0] if existing_res.data else {}).get("checklist_id") or "")
+            supabase.table("goal_checklist_items").delete().eq("id", target_item_id).eq("user_id", auth_uid).execute()
+            synced_goal = _sync_goal_progress_from_checklist(auth_uid, checklist_id) if checklist_id else None
+            return jsonify({"status": "success", "synced_goal": synced_goal}), 200
+    except Exception as e:
+        logging.error(f"Fel i /api/checklists/items: {e}")
+        return jsonify({"status": "error", "message": f"Kunde inte uppdatera checklista-punkt: {str(e)}"}), 500
+
+
 # ---------------------------------------------------------------------------
 # GDPR: KOMPLETT DATAEXPORT & PERMANENT RADERING AV KONTO + ALL DATA
 # ---------------------------------------------------------------------------
@@ -2305,6 +2645,7 @@ def export_user_data():
         "message_feedback": [],
         "insights": [],
         "goals": [],
+        "checklists": [],
         "reminders": [],
         "promo_redemptions": [],
         "organization_members": [],
@@ -2337,6 +2678,18 @@ def export_user_data():
         export_payload["message_feedback"] = fb.data or []
         export_payload["insights"] = ins.data or []
         export_payload["goals"] = goals.data or []
+        try:
+            chk_rows = supabase.table("goal_checklists").select("*").eq("user_id", auth_uid).execute()
+            chk_items = supabase.table("goal_checklist_items").select("*").eq("user_id", auth_uid).execute()
+            export_payload["checklists"] = [
+                {
+                    **(c or {}),
+                    "items": [it for it in (chk_items.data or []) if it.get("checklist_id") == c.get("id")],
+                }
+                for c in (chk_rows.data or [])
+            ]
+        except Exception:
+            export_payload["checklists"] = []
         export_payload["reminders"] = rems.data or []
         jrn = supabase.table("falk_compass_journal").select("*").eq("user_id", auth_uid).execute()
         fmem = supabase.table("falk_memory").select("*").eq("user_id", auth_uid).execute()

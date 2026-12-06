@@ -249,6 +249,24 @@ def diagnose_friction_and_decisions(
         signals.append("decision_friction")
         recommended_focus.append("handlingskraft")
 
+    if any(
+        w in msg
+        for w in (
+            "språngbräda",
+            "katalysator",
+            "genombrott",
+            "vision",
+            "skala",
+            "skala upp",
+            "elon musk",
+            "tesla",
+            "spacex",
+        )
+    ):
+        signals.append("breakthrough_launch")
+        if "motivation" not in recommended_focus:
+            recommended_focus.append("motivation")
+
     for k, v in sorted(sliders.items(), key=lambda item: item[1], reverse=True):
         if v >= 50 and k not in recommended_focus:
             recommended_focus.append(k)
@@ -616,10 +634,21 @@ def build_falk_system_prompt(
         focus_sliders=focus_sliders,
         active_stage=stage_key,
     )
+    if friction_diag["primary_signal"] == "breakthrough_launch" or "breakthrough_launch" in friction_diag.get("signals", []):
+        friction_guidance = (
+            "Flytta samtalet från bred vision till konkret genomförande: ringa in (1) exakt problem/värde som ska lösas, "
+            "(2) bärande antagande som ännu är oprövat, (3) var den skarpaste flaskhalsen sitter just nu, och "
+            "(4) ett litet, avgränsat experiment eller beslut som nästa steg – utan tom pepp och inom frågebudgeten."
+        )
+    else:
+        friction_guidance = (
+            "Översätt låsningar till underliggande behov, tydliga mandat och ett litet val/steg utan att avgöra åt användaren."
+        )
+
     friction_note = (
         f"\n\n[FRIKTIONS- & BESLUTSDIAGNOSTIK]\n"
         f"- Läge: {friction_diag['primary_signal']} (fokusreglage-ankare: {friction_diag['primary_focus']})\n"
-        f"- Styrning: Översätt låsningar till underliggande behov, tydliga mandat och ett litet val/steg utan att avgöra åt användaren."
+        f"- Styrning: {friction_guidance}"
     )
 
     # Dynamisk frågebudget (max 2 i lugnt normalläge; max 1 vid stress/kris/kort svar)
