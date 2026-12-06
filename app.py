@@ -2457,7 +2457,19 @@ def handle_checklists(checklist_id: Optional[str] = None):
                 "sync_goal_progress": sync_goal_progress,
                 "sort_order": sort_order,
             }
-            res = supabase.table("goal_checklists").insert(row).execute()
+            res = None
+            for _attempt in range(3):
+                try:
+                    res = supabase.table("goal_checklists").insert(row).execute()
+                    break
+                except Exception as _e_retry:
+                    if "11" in str(_e_retry) or "temporarily unavailable" in str(_e_retry).lower():
+                        import time
+                        time.sleep(0.15)
+                        continue
+                    raise
+            if res is None:
+                res = supabase.table("goal_checklists").insert(row).execute()
             created = res.data[0] if res.data else row
             initial_items = data.get("items") if isinstance(data.get("items"), list) else []
             created_items = []
