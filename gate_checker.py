@@ -269,6 +269,7 @@ def validate_response_against_gates(
             response_format={"type": "json_object"},
             messages=[{"role": "system", "content": formatted_prompt}],
             temperature=0.0,
+            timeout=10.0,
         )
 
         _record_gate_telemetry("llm_gate")

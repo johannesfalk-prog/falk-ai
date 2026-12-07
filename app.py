@@ -884,6 +884,10 @@ def handle_chat():
             "message": "Fördjupning (+) och komprimering (-) kräver FALK Premium.",
         }), 403
 
+    import time as _chat_time
+    _t_chat_start = _chat_time.monotonic()
+    _t_ctx_start = _t_chat_start
+
     memories, compass_summary = ([], None)
     if not is_guest and auth_uid:
         memories, compass_summary = _fetch_user_continuity(auth_uid)
@@ -1110,12 +1114,16 @@ def handle_chat():
             "Säg INTE att du saknar förmåga att skapa påminnelser."
         )
 
+    _ctx_ms = int((_chat_time.monotonic() - _t_ctx_start) * 1000)
     convo_messages = clean_history + [{"role": "user", "content": message}]
+    _t_llm_start = _chat_time.monotonic()
     raw_reply = _call_llm(system_prompt, convo_messages)
+    _llm_ms = int((_chat_time.monotonic() - _t_llm_start) * 1000)
     prev_assistant = next(
         (m.get("content") for m in reversed(clean_history) if m.get("role") == "assistant" and m.get("content")),
         None,
     )
+    _t_gate_start = _chat_time.monotonic()
     final_reply = _apply_gate_filter(
         raw_reply,
         message,
@@ -1124,6 +1132,8 @@ def handle_chat():
         is_guest=is_guest,
         previous_assistant_response=prev_assistant,
     )
+    _gate_ms = int((_chat_time.monotonic() - _t_gate_start) * 1000)
+    _t_persist_start = _chat_time.monotonic()
 
     conversation_id = data.get("conversation_id")
     edit_message_id = str(data.get("edit_message_id") or "").strip()
@@ -1219,6 +1229,13 @@ def handle_chat():
                 moderator_meta["next_speaker"] = mod_overlap_event["selected_speaker"]
             elif not moderator_meta.get("next_speaker") and mod_next_speaker:
                 moderator_meta["next_speaker"] = mod_next_speaker
+
+    _persist_ms = int((_chat_time.monotonic() - _t_persist_start) * 1000)
+    _total_ms = int((_chat_time.monotonic() - _t_chat_start) * 1000)
+    logging.info(
+        f"/api/chat timing tier={user_tier} stage={next_stage} "
+        f"ctx={_ctx_ms}ms llm={_llm_ms}ms gate={_gate_ms}ms persist={_persist_ms}ms total={_total_ms}ms"
+    )
 
     return jsonify({
         "status": "success",
