@@ -272,6 +272,10 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
             except Exception as e:
                 logging.error(f"Groq-anrop misslyckades: {e}")
 
+    logging.error(
+        f"_call_llm utan giltigt svar | has_openai={bool(OPENAI_API_KEY)} primary={FALK_PRIMARY_MODEL} "
+        f"has_groq={bool(GROQ_API_KEY)} groq_model={FALK_GROQ_MODEL}"
+    )
     last_user = next((m["content"] for m in reversed(messages_payload) if m["role"] == "user"), "").strip()
     snippet = last_user[:140] if last_user else "din fråga"
     return (
@@ -2031,14 +2035,23 @@ def handle_reminders(item_id=None):
         return jsonify({"status": "error", "code": "PREMIUM_REQUIRED", "message": "Påminnelser kräver FALK Premium."}), 403
 
     if request.method == "GET":
-        res = (
-            supabase.table("user_reminders")
-            .select("*")
-            .eq("user_id", auth_uid)
-            .order("created_at", desc=True)
-            .execute()
-        )
-        return jsonify({"status": "success", "reminders": res.data or []}), 200
+        last_err = None
+        for attempt in range(2):
+            try:
+                res = (
+                    supabase.table("user_reminders")
+                    .select("*")
+                    .eq("user_id", auth_uid)
+                    .order("created_at", desc=True)
+                    .execute()
+                )
+                return jsonify({"status": "success", "reminders": res.data or []}), 200
+            except Exception as e:
+                last_err = e
+                logging.warning(f"GET /api/reminders försök {attempt + 1} misslyckades: {e}")
+                time.sleep(0.25)
+        logging.error(f"GET /api/reminders slutligt fel: {last_err}")
+        return jsonify({"status": "error", "message": "Kunde inte hämta påminnelser just nu."}), 503
 
     if request.method == "POST":
         try:
