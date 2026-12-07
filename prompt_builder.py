@@ -863,14 +863,17 @@ def build_falk_system_prompt(
         active_stage=stage_key,
         friction_diag=friction_diag,
     )
-    breakthrough_opts_text = "; ".join(breakthrough_state["options"])
-    breakthrough_note = (
-        f"\n\n[GENOMBROTTSSYSTEM – 4 STEG & ALTERNATIV]\n"
-        f"- Bedömd genombrottsfas: Steg {breakthrough_state['step']} – {breakthrough_state['title']} ({breakthrough_state['description']})\n"
-        f"- Möjliga lösningsvägar/alternativ att lyfta varsamt vid behov: {breakthrough_opts_text}\n"
-        f"- Styrning: Hjälp användaren se var i genombrottscykeln (1. Mättnad -> 2. Missnöje -> 3. Känslomässig tröskel -> 4. Insikt) "
-        f"läget befinner sig och presentera 2–3 konkreta, ödmjuka alternativ eller mikrosteg utan att tvinga fram val eller bryta frågebudgeten."
-    )
+    if breakthrough_state:
+        breakthrough_opts_text = "; ".join(breakthrough_state["options"])
+        breakthrough_note = (
+            f"\n\n[GENOMBROTTSSYSTEM – 4 STEG & ALTERNATIV]\n"
+            f"- Bedömd genombrottsfas: Steg {breakthrough_state['step']} – {breakthrough_state['title']} ({breakthrough_state['description']})\n"
+            f"- Möjliga lösningsvägar/alternativ att lyfta varsamt vid behov: {breakthrough_opts_text}\n"
+            f"- Styrning: Hjälp användaren se var i genombrottscykeln (1. Mättnad -> 2. Missnöje -> 3. Känslomässig tröskel -> 4. Insikt) "
+            f"läget befinner sig och presentera 2–3 konkreta, ödmjuka alternativ eller mikrosteg utan att tvinga fram val eller bryta frågebudgeten."
+        )
+    else:
+        breakthrough_note = ""
 
     # Dynamisk frågebudget (max 2 i lugnt normalläge; max 1 vid stress/kris/kort svar)
     question_budget = _resolve_question_budget(
