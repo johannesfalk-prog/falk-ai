@@ -283,6 +283,153 @@ def diagnose_friction_and_decisions(
     }
 
 
+
+BREAKTHROUGH_STAGES: Dict[str, Dict[str, str]] = {
+    "1_mattnad": {
+        "key": "1_mattnad",
+        "step": "1",
+        "title": "Mättnad",
+        "description": "Gränsen för nuvarande mönster, vana eller situation närmar sig – avtagande utväxling och uttömd energi.",
+    },
+    "2_missnoje": {
+        "key": "2_missnoje",
+        "step": "2",
+        "title": "Missnöje",
+        "description": "Mättnaden övergår i tydligt skav och inre spänning kring det som inte stämmer eller dränerar.",
+    },
+    "3_kanslomassig_troskel": {
+        "key": "3_kanslomassig_troskel",
+        "step": "3",
+        "title": "Känslomässig tröskel",
+        "description": "Belastningen når en kritisk punkt som gör status quo svårt att ignorera och frigör vilja till förändring.",
+    },
+    "4_insikt": {
+        "key": "4_insikt",
+        "step": "4",
+        "title": "Insikt",
+        "description": "Situation eller självbild ses i nytt ljus med en konkret väg eller ett litet nästa steg framåt.",
+    },
+}
+
+
+def analyze_breakthrough_state(
+    user_message: str = "",
+    focus_sliders: Optional[Dict[str, Any]] = None,
+    active_stage: str = "TRYGGHET",
+    friction_diag: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Bedömer aktuell fas i genombrottscykeln (1. Mättnad -> 2. Missnöje -> 3. Känslomässig tröskel -> 4. Insikt)
+    och föreslår 2-3 konkreta, icke-styrande alternativ för att lättare komma vidare mot lösning.
+    """
+    msg = (user_message or "").lower()
+    diag = friction_diag or diagnose_friction_and_decisions(
+        user_message=user_message,
+        focus_sliders=focus_sliders,
+        active_stage=active_stage,
+    )
+    signals = set(diag.get("signals") or [])
+    norm_stage = FalkStateMachine.normalize_stage(active_stage)
+
+    has_insight_cue = any(
+        w in msg
+        for w in (
+            "jag ser nu",
+            "det handlar egentligen om",
+            "ny vinkel",
+            "insikt",
+            "klarnar",
+            "lösning",
+            "alternativ",
+            "nästa steg",
+            "jag inser",
+            "poängen är",
+        )
+    )
+    has_threshold_cue = (
+        any(
+            w in msg
+            for w in (
+                "orkar inte längre",
+                "räcker nu",
+                "brytpunkt",
+                "stopp",
+                "nog nu",
+                "går inte längre",
+                "vågar inte ignorera",
+                "måste förändra",
+                "vändpunkt",
+            )
+        )
+        or "overload_or_tempo" in signals
+    )
+    has_dissatisfaction_cue = (
+        any(
+            w in msg
+            for w in (
+                "skaver",
+                "irriterar",
+                "dränerar",
+                "trött på",
+                "skav",
+                "skaver i",
+                "fel i",
+                "spänning",
+                "otillfredsställande",
+                "skuld",
+                "anklagar",
+            )
+        )
+        or "position_vs_need" in signals
+        or "unclear_mandate_or_ownership" in signals
+    )
+
+    if has_insight_cue or norm_stage in ("KLARHET", "HANDLING", "REFLEKTION"):
+        stage_key = "4_insikt"
+    elif has_threshold_cue or "breakthrough_launch" in signals:
+        stage_key = "3_kanslomassig_troskel"
+    elif has_dissatisfaction_cue or "decision_friction" in signals or norm_stage in ("UTFORSKANDE", "PERSPEKTIV"):
+        stage_key = "2_missnoje"
+    else:
+        stage_key = "1_mattnad"
+
+    stage_meta = BREAKTHROUGH_STAGES[stage_key]
+
+    if stage_key == "1_mattnad":
+        options = [
+            "Ringa in exakt vad i nuvarande rutin eller mönster som ger sämst utväxling just nu",
+            "Jämföra vad som händer om du behåller nuvarande tempo i 2 veckor mot att justera en liten vana",
+            "Kartlägga vilket universellt behov som är eftersatt bakom mättnaden",
+        ]
+    elif stage_key == "2_missnoje":
+        options = [
+            "Sätta ord på det tydligaste skavet utan att döma dig själv eller andra",
+            "Skilja på det du kan påverka i din kontrollcirkel och det som ligger utanför",
+            "Prova ett litet experiment (Mikromod) för att testa en annan respons",
+        ]
+    elif stage_key == "3_kanslomassig_troskel":
+        options = [
+            "Sänka tempot tillfälligt och välja ett enda avgränsat beslut som skapar omedelbar avlastning",
+            "Formulera vad gränsen går vid framåt och vad som behöver förändras först",
+            "Ställa 2–3 konkreta handlingsalternativ mot varandra utifrån din kompass och konsekvenser",
+        ]
+    else:
+        options = [
+            "Välja det minsta konkreta steget (Mikromod) att testa under kommande dagar",
+            "Pröva 2–3 olika vägar framåt med för-/nackdelar och nästa ordningens konsekvenser",
+            "Avgöra vilket beslut som är viktigast att ta nu kontra att avvakta med",
+        ]
+
+    return {
+        "stage_key": stage_meta["key"],
+        "step": stage_meta["step"],
+        "title": stage_meta["title"],
+        "description": stage_meta["description"],
+        "signals": sorted(signals),
+        "primary_focus": diag.get("primary_focus", "motivation"),
+        "options": options,
+    }
+
 def _build_focus_layer(focus_sliders: Optional[Dict[str, Any]]) -> str:
     if not focus_sliders or not isinstance(focus_sliders, dict):
         return ""
@@ -650,6 +797,20 @@ def build_falk_system_prompt(
         f"- Läge: {friction_diag['primary_signal']} (fokusreglage-ankare: {friction_diag['primary_focus']})\n"
         f"- Styrning: {friction_guidance}"
     )
+    breakthrough_state = analyze_breakthrough_state(
+        user_message=user_message,
+        focus_sliders=focus_sliders,
+        active_stage=stage_key,
+        friction_diag=friction_diag,
+    )
+    breakthrough_opts_text = "; ".join(breakthrough_state["options"])
+    breakthrough_note = (
+        f"\n\n[GENOMBROTTSSYSTEM – 4 STEG & ALTERNATIV]\n"
+        f"- Bedömd genombrottsfas: Steg {breakthrough_state['step']} – {breakthrough_state['title']} ({breakthrough_state['description']})\n"
+        f"- Möjliga lösningsvägar/alternativ att lyfta varsamt vid behov: {breakthrough_opts_text}\n"
+        f"- Styrning: Hjälp användaren se var i genombrottscykeln (1. Mättnad -> 2. Missnöje -> 3. Känslomässig tröskel -> 4. Insikt) "
+        f"läget befinner sig och presentera 2–3 konkreta, ödmjuka alternativ eller mikrosteg utan att tvinga fram val eller bryta frågebudgeten."
+    )
 
     # Dynamisk frågebudget (max 2 i lugnt normalläge; max 1 vid stress/kris/kort svar)
     question_budget = _resolve_question_budget(
@@ -825,7 +986,7 @@ def build_falk_system_prompt(
         f"{stage_block}\n\n"
         f"LAGER 3 – SITUATION PLAYBOOK:\n{situation_block}\n\n"
         f"LAGER 4 – MENTALA MODELLER:\n{models_block}"
-        f"{focus_block}{friction_note}"
+        f"{focus_block}{friction_note}{breakthrough_note}"
         f"{user_identity_block}"
         f"{continuity_block}"
         f"{quality_layer}"

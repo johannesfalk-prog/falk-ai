@@ -13,7 +13,7 @@ from supabase import create_client, Client
 
 from safety_guardrails import evaluate_safety_and_crisis
 from state_machine import FalkStateMachine
-from prompt_builder import build_falk_system_prompt, COMPASS_SESSIONS
+from prompt_builder import build_falk_system_prompt, COMPASS_SESSIONS, analyze_breakthrough_state
 from gate_checker import validate_response_against_gates
 from exercise_library import FALK_15_EXERCISE_CARDS, get_library_cards
 from b2b_extensions import (
@@ -1237,6 +1237,12 @@ def handle_chat():
         f"ctx={_ctx_ms}ms llm={_llm_ms}ms gate={_gate_ms}ms persist={_persist_ms}ms total={_total_ms}ms"
     )
 
+    _breakthrough_meta = None if is_moderator_session else analyze_breakthrough_state(
+        user_message=message if "message" in locals() else "",
+        focus_sliders=focus_sliders if "focus_sliders" in locals() else None,
+        active_stage=next_stage,
+    )
+
     return jsonify({
         "status": "success",
         "reply": final_reply,
@@ -1248,6 +1254,7 @@ def handle_chat():
         "suggested_goal": None if is_moderator_session else _extract_goal_suggestion(message if "message" in locals() else "", is_guest if "is_guest" in locals() else True),
         "reminder": _created_reminder,
         "moderator_meta": moderator_meta,
+        "breakthrough": _breakthrough_meta,
     }), 200
 
 
