@@ -145,7 +145,8 @@ def classify_memory_content(
 def generate_embedding(text: str) -> List[float]:
     res = openai_client.embeddings.create(
         model="text-embedding-3-small",
-        input=text
+        input=text,
+        timeout=8.0,
     )
     return res.data[0].embedding
 
