@@ -218,7 +218,7 @@ def _check_guest_quota(identifier: str, limit: int = 6) -> Tuple[bool, int]:
 def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_tokens: int = 650) -> str:
     import time
     full_messages = [{"role": "system", "content": system_prompt}] + messages_payload
-    deadline = time.monotonic() + 24.0
+    deadline = time.monotonic() + 28.0
 
     if OPENAI_API_KEY:
         try:
@@ -227,15 +227,16 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
             openai_models = list(dict.fromkeys([FALK_PRIMARY_MODEL, "gpt-4o", "gpt-4o-mini"]))
             for model_name in openai_models:
                 remaining = deadline - time.monotonic()
-                if remaining < 4.0:
+                if remaining < 5.0:
                     break
+                per_call_timeout = min(10.0, max(3.5, remaining - 3.5))
                 try:
                     res = client.chat.completions.create(
                         model=model_name,
                         messages=full_messages,
                         temperature=0.65,
                         max_tokens=max_tokens,
-                        timeout=min(15.0, remaining),
+                        timeout=per_call_timeout,
                     )
                     content = (res.choices[0].message.content or "").strip()
                     if content:
@@ -247,7 +248,7 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
 
     if GROQ_API_KEY:
         remaining = deadline - time.monotonic()
-        if remaining >= 3.0:
+        if remaining >= 2.5:
             try:
                 res = requests.post(
                     "https://api.groq.com/openai/v1/chat/completions",
@@ -261,7 +262,7 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
                         "temperature": 0.65,
                         "max_tokens": max_tokens,
                     },
-                    timeout=min(12.0, remaining),
+                    timeout=min(10.0, remaining),
                 )
                 if res.status_code == 200:
                     content = res.json()["choices"][0]["message"]["content"].strip()
@@ -271,12 +272,12 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
             except Exception as e:
                 logging.error(f"Groq-anrop misslyckades: {e}")
 
-    last_user = next((m["content"] for m in reversed(messages_payload) if m["role"] == "user"), "")
+    last_user = next((m["content"] for m in reversed(messages_payload) if m["role"] == "user"), "").strip()
+    snippet = last_user[:140] if last_user else "din fråga"
     return (
-        f"Jag hör att du bär på tankar kring \"{last_user[:120]}\". "
-        "Om vi lyfter blicken ett ögonblick – vad känns viktigast för dig att få klarhet i just nu?"
+        f"Jag kunde tyvärr inte hämta ett fullständigt modellsvar just nu gällande \"{snippet}\". "
+        "Kontrollera gärna att API-nycklar och modellkonfiguration är aktiva i miljön, eller skicka frågan igen så försöker vi på nytt."
     )
-
 
 FORBIDDEN_FALK_PHRASES = (
     "du borde",
