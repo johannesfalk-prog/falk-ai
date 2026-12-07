@@ -317,7 +317,7 @@ def analyze_breakthrough_state(
     focus_sliders: Optional[Dict[str, Any]] = None,
     active_stage: str = "TRYGGHET",
     friction_diag: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+) -> Optional[Dict[str, Any]]:
     """
     Bedömer aktuell fas i genombrottscykeln (1. Mättnad -> 2. Missnöje -> 3. Känslomässig tröskel -> 4. Insikt)
     och föreslår 2-3 konkreta, icke-styrande alternativ för att lättare komma vidare mot lösning.
@@ -384,14 +384,74 @@ def analyze_breakthrough_state(
         or "unclear_mandate_or_ownership" in signals
     )
 
+    external_operational_cues = (
+        "sälja in",
+        "hur ska jag gå tillväga",
+        "marknadsföring",
+        "kampanj",
+        "prismodell",
+        "upphandling",
+        "offert",
+        "kundsegment",
+        "b2b",
+        "vårdinstanser",
+        "hur bygger jag",
+        "hur konfigurerar",
+        "bugg",
+        "api",
+        "sql",
+        "deploy",
+    )
+    personal_inner_cues = (
+        "jag ",
+        "mig ",
+        "min ",
+        "mitt ",
+        "mina ",
+        "känner",
+        "känsla",
+        "fastnat",
+        "körd",
+        "osäker",
+        "rädd",
+        "orolig",
+        "trött",
+        "dränerad",
+        "skaver",
+        "samvete",
+    )
+    is_external_operational = any(w in msg for w in external_operational_cues) and not any(
+        w in msg for w in personal_inner_cues
+    )
+    has_saturation_cue = (
+        any(
+            w in msg
+            for w in (
+                "mättnad",
+                "mättad",
+                "samma gamla",
+                "upprepar sig",
+                "står still",
+                "ingen energi",
+                "tomt",
+            )
+        )
+        or bool(signals)
+    )
+
+    if is_external_operational:
+        return None
+
     if has_insight_cue or norm_stage in ("KLARHET", "HANDLING", "REFLEKTION"):
         stage_key = "4_insikt"
     elif has_threshold_cue or "breakthrough_launch" in signals:
         stage_key = "3_kanslomassig_troskel"
     elif has_dissatisfaction_cue or "decision_friction" in signals or norm_stage in ("UTFORSKANDE", "PERSPEKTIV"):
         stage_key = "2_missnoje"
-    else:
+    elif has_saturation_cue:
         stage_key = "1_mattnad"
+    else:
+        return None
 
     stage_meta = BREAKTHROUGH_STAGES[stage_key]
 
