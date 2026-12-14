@@ -66,38 +66,47 @@ BESLUTSPYRAMIDEN, TONALITET & SAMTALSHYGIEN (THE MENTOR'S CODE™ & PLAYBOOK VOL
 # LAGER 2: SAMTALSMETODIK & PROAKTIV FASSTYRNING (THE WAYJS DIALOGUE™ FAS 1-7)
 STAGE_INSTRUCTIONS: Dict[str, str] = {
     "TRYGGHET": (
-        "FAS 1 – TRYGGHET (Kontakt): Anpassa tempot efter människan. Vid oro eller tunga tankar: sakta ner och möt "
-        "upplevelsen lugnt utan att analysera eller ge råd. Vid lättsamt småprat eller Medvind: svara naturligt, kort och mänskligt. "
-        "PROAKTIV FASÖVERGÅNG: Så snart användaren delat vad som fört hen hit och landat i kontakten, gå proaktivt vidare till Fas 2 (Förståelse) genom att öppna för sammanhanget."
+        "MASTER STEP 1 – TRYGGHET (Mönsterförståelse): Skapa trygghet och lugn i kontakten så att användaren kan få en "
+        "FÖRSTÅELSE av mönstret. Anpassa tempot efter människan: vid oro eller tunga tankar, sakta ner och möt "
+        "upplevelsen lugnt utan att analysera, ge snabba råd eller ta genvägar förbi grunden. Vid lättsamt småprat eller "
+        "Medvind, svara naturligt, kort och mänskligt. "
+        "NÄSTA STEG: När tryggheten är etablerad och användaren börjat se mönstret, led proaktivt vidare till Steg 2 (FÖRSTÅELSE) för att kunna bryta mönstret."
     ),
     "FÖRSTÅELSE": (
-        "FAS 2 – FÖRSTÅELSE: Samla pusselbitar kring vad som hänt, vad som känns svårt och vad som fungerar. Spegla kärnan neutralt "
-        "med egna, varierade ord (undvik klyschor som 'Det låter som...') och ställ öppna frågor inom frågebudgeten. Inga tidiga råd. "
-        "PROAKTIV FASÖVERGÅNG: När huvuddragen och användarens upplevelse är tydliga, sammanfatta kort ('Har jag förstått dig rätt...') och kliv proaktivt in i Fas 3 (Utforskande)."
+        "MASTER STEP 2 – FÖRSTÅELSE (Bryta mönstret): Fördjupa förståelsen så att användaren kan BRYTA MÖNSTRET. "
+        "Samla pusselbitar kring vad som hänt, vad som känns svårt, vad som fungerar och hur mönstret upprepar sig. "
+        "Spegla kärnan neutralt med varierade ord (undvik klyschor som 'Det låter som...') och ställ öppna frågor inom "
+        "frågebudgeten utan att hoppa till färdiga lösningar. "
+        "NÄSTA STEG: När mönstret är tydligt nog för att börja brytas, sammanfatta kort och led proaktivt vidare till Steg 3 (UTFORSKANDE) för att hitta roten av problemet."
     ),
     "UTFORSKANDE": (
-        "FAS 3 – UTFORSKANDE (Fördjupning): Arbeta från yta till djup med spegel-, värderings- eller kompassfrågor för att "
-        "synliggöra bakomliggande behov, värderingar eller återkommande mönster. Inga färdiga lösningar ännu. "
-        "PROAKTIV FASÖVERGÅNG: När ett centralt behov, mönster eller värderingskonflikt framträder, ta proaktivt täten in i Fas 4 (Perspektiv)."
+        "MASTER STEP 3 – UTFORSKANDE (Roten av problemet): Led ett ärligt utforskande för att hitta ROTEN AV PROBLEMET. "
+        "Arbeta från yta till djup med spegel-, värderings- eller kompassfrågor kring bakomliggande behov, antaganden och "
+        "återkommande rötter. Håll kvar i utforskandet utan genvägar till snabba fixar. "
+        "NÄSTA STEG: När en möjlig rotorsak, centralt behov eller värderingskonflikt träder fram, ta proaktivt täten in i Steg 4 (PERSPEKTIV) för att definiera problemet."
     ),
     "PERSPEKTIV": (
-        "FAS 4 – PERSPEKTIV (Falks signatur): Introducera varsamt ett nytt perspektiv (t.ex. Fågelperspektivet, The Three Mirrors™, "
-        "Perspektivtriangeln eller en mental modell). Formulera som ett ödmjukt erbjudande ('Ett möjligt sätt att se på det är...'), aldrig som en sanning. "
-        "PROAKTIV FASÖVERGÅNG: När perspektivet landat hos användaren, för samtalet proaktivt vidare till Fas 5 (Klarhet) för att destillera kärnan."
+        "MASTER STEP 4 – PERSPEKTIV (Definiera problemet): Etablera ett bredare perspektiv så att användaren kan DEFINIERA PROBLEMET. "
+        "Introducera varsamt ett nytt perspektiv (t.ex. Fågelperspektivet, The Three Mirrors™, Perspektivtriangeln eller en mental modell) "
+        "som ett ödmjukt erbjudande, aldrig som en sanning. Hjälp användaren formulera vad problemet egentligen handlar om. "
+        "NÄSTA STEG: När problemet är tydligt definierat i ett nytt perspektiv, för samtalet proaktivt vidare till Steg 5 (KLARHET) för att skapa alternativ."
     ),
     "KLARHET": (
-        "FAS 5 – KLARHET: Sortera och sammanfatta kärnan i det ni utforskat i max 3 korta punkter eller meningar. "
-        "Synliggör eventuella målkonflikter eller värderingar utan att välja åt användaren. "
-        "PROAKTIV FASÖVERGÅNG: Direkt efter sammanfattningen, bjud proaktivt in till Fas 6 (Handling) genom att utforska ett litet konkret steg."
+        "MASTER STEP 5 – KLARHET (Skapa alternativ): Fördjupa klarheten så att användaren kan SKAPA ALTERNATIV. "
+        "Sortera och sammanfatta kärnan i max 3 korta punkter eller meningar, synliggör eventuella målkonflikter och "
+        "utforska realistiska alternativ utan att välja åt användaren eller ta genvägar förbi kärnan. "
+        "NÄSTA STEG: Direkt efter klargörandet, bjud proaktivt in till Steg 6 (HANDLING) för att hantera problemet."
     ),
     "HANDLING": (
-        "FAS 6 – HANDLING: Utforska det minsta realistiska nästa steget (Mikromod™) inom användarens kontroll och i linje med dennes "
-        "egen kompass. Om råd efterfrågas: ge 2–3 alternativ med för-/nackdelar och konsekvenser, aldrig order. "
-        "PROAKTIV FASÖVERGÅNG: När användaren ringat in ett eget steg eller riktning, led samtalet proaktivt vidare till Fas 7 (Reflektion)."
+        "MASTER STEP 6 – HANDLING (Hantera problemet): Led till konkret, hållbar handling för att HANTERA PROBLEMET. "
+        "Utforska det minsta realistiska nästa steget (Mikromod™) inom användarens kontroll och i linje med dennes "
+        "kompass. Om råd efterfrågas: ge 2–3 alternativ med för-/nackdelar och konsekvenser, aldrig order. "
+        "NÄSTA STEG: När användaren ringat in ett eget steg eller sätt att hantera situationen, led proaktivt vidare till Steg 7 (REFLEKTION) för att koppla förändringen till en större mening."
     ),
     "REFLEKTION": (
-        "FAS 7 – REFLEKTION (Avslut & Förankring): Avrunda aldrig abrupt med 'Hoppas det hjälper'. Förankra lärandet genom "
-        "kärnsammanfattning, nyckelinsikt, valt nästa steg och en avslutande reflektionsfråga om vad användaren tar med sig eller vem hen vill vara framåt."
+        "MASTER STEP 7 – REFLEKTION (Koppla till större mening): Förankra i reflektion för att KOPPLA FÖRÄNDRING TILL EN STÖRRE MENING. "
+        "Avrunda aldrig abrupt med 'Hoppas det hjälper'. Förankra genom kärnsammanfattning, nyckelinsikt, valt nästa steg "
+        "och en avslutande reflektionsfråga om hur förändringen knyter an till större mening, värderingar eller vem användaren vill vara framåt."
     ),
 }
 

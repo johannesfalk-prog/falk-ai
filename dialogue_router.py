@@ -680,6 +680,10 @@ def reset_user_journal(raw_user_id):
             return auth_err
         supabase_client.table('falk_compass_journal').delete().eq('user_id', user_id).execute()
         supabase_client.table('falk_memory').delete().eq('user_id', user_id).execute()
+        try:
+            supabase_client.table('user_insights').delete().eq('user_id', user_id).execute()
+        except Exception:
+            pass
         return jsonify({
             'status': 'success',
             'message': f'Journal och minnen rensade för användare {raw_user_id}'
@@ -693,67 +697,48 @@ def reset_user_journal(raw_user_id):
 # ----------------------------------------------------
 # PERSISTENCE ENDPOINTS (Insikter, Påminnelser & Mål)
 # ----------------------------------------------------
-def _build_insert_payload(data, item_type, text):
-    raw_user_id = data.get('user_id', '')
-    dummy_uuid = '00000000-0000-0000-0000-000000000000'
-    payload = {
+def _authorize_persistence_request(raw_user_id):
+    if not raw_user_id:
+        return None, (jsonify({'status': 'error', 'message': 'Användar-ID saknas.'}), 400)
+    return _authorize_user(raw_user_id)
+
+def _build_insert_payload(user_id, item_type, text):
+    return {
+        'user_id': user_id,
         'type': item_type,
         'content': text
     }
-    if not raw_user_id or raw_user_id == dummy_uuid:
-        payload['user_id'] = None
-        payload['guest_uuid'] = raw_user_id or dummy_uuid
-    else:
-        payload['user_id'] = ensure_uuid(raw_user_id)
-    return payload
+
+def _handle_persistence_collection(item_type, response_key):
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    if request.method == 'POST':
+        data = request.get_json() or {}
+        raw_user_id = data.get('user_id', '')
+        user_id, auth_err = _authorize_persistence_request(raw_user_id)
+        if auth_err:
+            return auth_err
+        text = (data.get('text') or '').strip()
+        if not text:
+            return jsonify({'error': 'Missing text'}), 400
+        payload = _build_insert_payload(user_id, item_type, text)
+        res = supabase_client.table('user_insights').insert(payload).execute()
+        return jsonify({'status': 'success', 'data': res.data}), 201
+    raw_user_id = request.args.get('user_id', '')
+    user_id, auth_err = _authorize_persistence_request(raw_user_id)
+    if auth_err:
+        return auth_err
+    res = supabase_client.table('user_insights').select('*').eq('user_id', user_id).eq('type', item_type).execute()
+    return jsonify({response_key: res.data}), 200
 
 @dialogue_bp.route('/insights', methods=['GET', 'POST', 'OPTIONS'])
 def handle_insights():
-    from flask import request, jsonify
-    supabase = get_supabase()
-    if request.method == 'POST':
-        data = request.get_json() or {}
-        text = data.get('text', '')
-        if not text:
-            return jsonify({'error': 'Missing text'}), 400
-        payload = _build_insert_payload(data, 'insikt', text)
-        res = supabase.table('user_insights').insert(payload).execute()
-        return jsonify({'status': 'success', 'data': res.data}), 201
-    else:
-        user_id = ensure_uuid(request.args.get('user_id', '00000000-0000-0000-0000-000000000000'))
-        res = supabase.table('user_insights').select('*').or_(f"user_id.eq.{user_id},guest_uuid.eq.{user_id}").eq('type', 'insikt').execute()
-        return jsonify({'insights': res.data}), 200
+    return _handle_persistence_collection('insikt', 'insights')
 
 @dialogue_bp.route('/reminders', methods=['GET', 'POST', 'OPTIONS'])
 def handle_reminders():
-    from flask import request, jsonify
-    supabase = get_supabase()
-    if request.method == 'POST':
-        data = request.get_json() or {}
-        text = data.get('text', '')
-        if not text:
-            return jsonify({'error': 'Missing text'}), 400
-        payload = _build_insert_payload(data, 'påminnelse', text)
-        res = supabase.table('user_insights').insert(payload).execute()
-        return jsonify({'status': 'success', 'data': res.data}), 201
-    else:
-        user_id = ensure_uuid(request.args.get('user_id', '00000000-0000-0000-0000-000000000000'))
-        res = supabase.table('user_insights').select('*').or_(f"user_id.eq.{user_id},guest_uuid.eq.{user_id}").eq('type', 'påminnelse').execute()
-        return jsonify({'reminders': res.data}), 200
+    return _handle_persistence_collection('påminnelse', 'reminders')
 
 @dialogue_bp.route('/goals', methods=['GET', 'POST', 'OPTIONS'])
 def handle_goals():
-    from flask import request, jsonify
-    supabase = get_supabase()
-    if request.method == 'POST':
-        data = request.get_json() or {}
-        text = data.get('text', '')
-        if not text:
-            return jsonify({'error': 'Missing text'}), 400
-        payload = _build_insert_payload(data, 'mål', text)
-        res = supabase.table('user_insights').insert(payload).execute()
-        return jsonify({'status': 'success', 'data': res.data}), 201
-    else:
-        user_id = ensure_uuid(request.args.get('user_id', '00000000-0000-0000-0000-000000000000'))
-        res = supabase.table('user_insights').select('*').or_(f"user_id.eq.{user_id},guest_uuid.eq.{user_id}").eq('type', 'mål').execute()
-        return jsonify({'goals': res.data}), 200
+    return _handle_persistence_collection('mål', 'goals')

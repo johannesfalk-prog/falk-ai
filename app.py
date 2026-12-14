@@ -2428,6 +2428,131 @@ def _sync_goal_progress_from_checklist(auth_uid: str, checklist_id: str) -> Opti
         return None
 
 
+
+def _classify_buyer_profile(raw_buyer_type: str, summary: str, coaching_format: str) -> str:
+    norm = str(raw_buyer_type or "").strip().lower()
+    if norm in ("logical", "logisk"):
+        return "logical"
+    if norm in ("emotional", "emotionell"):
+        return "emotional"
+    text = f"{summary} {coaching_format}".lower()
+    logical_cues = ("struktur", "analys", "plan", "mål", "mätbar", "kriterier", "steg", "budget", "roi", "beslut", "jämför")
+    emotional_cues = ("känsla", "känner", "oro", "trygghet", "relation", "hjärta", "stöd", "närhet", "rädd", "trött", "längtar")
+    log_score = sum(1 for w in logical_cues if w in text)
+    emo_score = sum(1 for w in emotional_cues if w in text)
+    return "emotional" if emo_score > log_score else "logical"
+
+
+def _deliver_consultation_to_support(payload: Dict[str, Any]) -> tuple[bool, str]:
+    recipient = "support@wayjs.com"
+    webhook_url = str(os.environ.get("CONSULTATION_WEBHOOK_URL") or "").strip()
+    if webhook_url:
+        try:
+            resp = requests.post(
+                webhook_url,
+                json={"to": recipient, "consultation": payload},
+                timeout=10,
+            )
+            if 200 <= resp.status_code < 300:
+                return True, ""
+            logging.error(f"Konsultations-webhook misslyckades med status {resp.status_code}")
+            return False, "Kunde inte skicka konsultationsförfrågan just nu. Försök igen senare."
+        except Exception as exc:
+            logging.error(f"Fel vid anrop till CONSULTATION_WEBHOOK_URL: {exc}")
+            return False, "Kunde inte skicka konsultationsförfrågan just nu. Försök igen senare."
+
+    smtp_host = str(os.environ.get("SMTP_HOST") or "").strip()
+    if smtp_host:
+        try:
+            import smtplib
+            from email.message import EmailMessage
+
+            smtp_port = int(os.environ.get("SMTP_PORT") or "587")
+            smtp_user = str(os.environ.get("SMTP_USER") or "").strip()
+            smtp_pass = str(os.environ.get("SMTP_PASSWORD") or "").strip()
+            sender = str(os.environ.get("SMTP_FROM") or smtp_user or recipient).strip()
+
+            msg = EmailMessage()
+            msg["Subject"] = f"Ny konsultationsförfrågan ({payload.get('coaching_format', '1-on-1')}) - {payload.get('name')}"
+            msg["From"] = sender
+            msg["To"] = recipient
+            body_lines = [
+                f"Namn: {payload.get('name')}",
+                f"E-post: {payload.get('email') or '-'}",
+                f"Telefon: {payload.get('phone') or '-'}",
+                f"Önskad kontaktväg: {payload.get('preferred_contact')}",
+                f"Coachingformat: {payload.get('coaching_format')}",
+                f"Köparprofil: {payload.get('buyer_profile')}",
+                f"Sessionssammanfattning (valfri): {payload.get('session_summary') or 'Ingen sammanfattning angiven'}",
+            ]
+            msg.set_content("\n".join(body_lines))
+
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+                server.starttls()
+                if smtp_user and smtp_pass:
+                    server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+            return True, ""
+        except Exception as exc:
+            logging.error(f"Fel vid SMTP-utskick för konsultation: {exc}")
+            return False, "Kunde inte skicka e-post till support@wayjs.com just nu. Försök igen senare."
+
+    return False, "E-post- eller webhooktjänst för konsultationsutskick är inte konfigurerad i miljön (CONSULTATION_WEBHOOK_URL eller SMTP_HOST saknas)."
+
+
+@app.route("/api/consultation", methods=["POST", "OPTIONS"])
+def handle_consultation():
+    if request.method == "OPTIONS":
+        return "", 200
+
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()
+    email = str(data.get("email") or "").strip()
+    phone = str(data.get("phone") or "").strip()
+    preferred_contact = str(data.get("preferred_contact") or "").strip().lower()
+    coaching_format = str(data.get("coaching_format") or "1-on-1").strip()
+    session_summary = str(data.get("session_summary") or "").strip()
+    buyer_profile = _classify_buyer_profile(
+        str(data.get("buyer_profile") or data.get("buyer_type") or ""),
+        session_summary,
+        coaching_format,
+    )
+
+    if preferred_contact in ("telefon", "phone", "tel"):
+        preferred_contact = "phone"
+    elif preferred_contact in ("e-post", "epost", "email", "mail"):
+        preferred_contact = "email"
+
+    if not name:
+        return jsonify({"status": "error", "message": "Namn är obligatoriskt."}), 400
+    if not email and not phone:
+        return jsonify({"status": "error", "message": "Ange minst e-postadress eller telefonnummer."}), 400
+    if preferred_contact not in ("email", "phone"):
+        return jsonify({"status": "error", "message": "Ange hur du helst vill bli kontaktad (e-post eller telefon)."}), 400
+    if preferred_contact == "phone" and not phone:
+        return jsonify({"status": "error", "message": "Telefonnummer är obligatoriskt när du vill bli kontaktad via telefon."}), 400
+
+    clean_payload = {
+        "name": name[:160],
+        "email": email[:160],
+        "phone": phone[:60],
+        "preferred_contact": preferred_contact,
+        "coaching_format": coaching_format[:60] or "1-on-1",
+        "buyer_profile": buyer_profile,
+        "session_summary": session_summary[:2500],
+        "recipient": "support@wayjs.com",
+    }
+
+    sent, err_msg = _deliver_consultation_to_support(clean_payload)
+    if not sent:
+        return jsonify({"status": "error", "message": err_msg}), 503
+
+    return jsonify({
+        "status": "success",
+        "message": "Din konsultationsförfrågan har skickats till support@wayjs.com.",
+        "buyer_profile": buyer_profile,
+    }), 200
+
 @app.route("/api/checklists", methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"])
 @app.route("/api/checklists/<checklist_id>", methods=["GET", "PATCH", "DELETE", "OPTIONS"])
 def handle_checklists(checklist_id: Optional[str] = None):
@@ -3261,12 +3386,27 @@ _B2B_SURVEY_ANON_STATS: Dict[str, Dict[str, Any]] = {}
 _B2B_SURVEY_STATS_TABLE = (os.getenv("B2B_SURVEY_STATS_TABLE") or "b2b_survey_stats").strip()
 
 
+_B2B_SURVEY_RETENTION_DAYS = max(0, int(os.getenv("B2B_SURVEY_RETENTION_DAYS") or "365"))
+
+
+def _purge_expired_b2b_survey_stats() -> None:
+    if not supabase or not _B2B_SURVEY_STATS_TABLE or _B2B_SURVEY_RETENTION_DAYS <= 0:
+        return
+    try:
+        from datetime import datetime, timedelta, timezone
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=_B2B_SURVEY_RETENTION_DAYS)).isoformat()
+        supabase.table(_B2B_SURVEY_STATS_TABLE).delete().lt("updated_at", cutoff).execute()
+    except Exception as e:
+        logging.debug(f"B2B enkätgallring hoppades över (tabell saknar updated_at eller policy): {e}")
+
+
 def _persist_b2b_survey_dispatch_stat(org_key: str, dispatched_count: int) -> None:
     entry = _B2B_SURVEY_ANON_STATS.setdefault(
         org_key,
         {"dispatched_count": 0, "respondent_uids": set()},
     )
     entry["dispatched_count"] = int(dispatched_count or 0)
+    _purge_expired_b2b_survey_stats()
     if not supabase or not _B2B_SURVEY_STATS_TABLE:
         return
     try:
@@ -4033,6 +4173,9 @@ def b2b_org_analytics():
 
     requested_org_id = request.args.get("org_id", "").strip() or None
     department = request.args.get("department", "").strip() or None
+    period = (request.args.get("period", "all") or "all").strip().lower()
+    keyword = (request.args.get("keyword", "") or "").strip().lower()
+    survey_track = (request.args.get("survey_track", "all") or "all").strip().lower()
 
     admin_mem, org_row = _get_active_b2b_admin_membership(auth_uid, requested_org_id)
     if not admin_mem or not org_row:
@@ -4043,6 +4186,7 @@ def b2b_org_analytics():
         }), 403
 
     org_id = org_row["id"]
+    _purge_expired_b2b_survey_stats()
     try:
         rpc_res = supabase.rpc(
             "get_b2b_org_analytics",
@@ -4054,6 +4198,33 @@ def b2b_org_analytics():
         if not isinstance(payload, dict):
             payload = {}
 
+        org_prefix = f"{org_id}:"
+        matched_surveys = []
+        total_dispatched = 0
+        total_responded = 0
+        for s_key, s_entry in _B2B_SURVEY_ANON_STATS.items():
+            if not str(s_key).startswith(org_prefix):
+                continue
+            s_title = str(s_key)[len(org_prefix):]
+            lower_title = s_title.lower()
+            if survey_track == "safety" and ("arbetsmilj" in lower_title or "work_env" in lower_title):
+                continue
+            if survey_track in ("work_env", "work_environment") and "arbetsmilj" not in lower_title and "work_env" not in lower_title:
+                continue
+            if keyword and keyword not in lower_title:
+                continue
+            disp = int(s_entry.get("dispatched_count") or 0)
+            uids = s_entry.get("respondent_uids")
+            resp = len(uids) if isinstance(uids, (set, list, tuple)) else int(s_entry.get("respondent_count") or 0)
+            total_dispatched += disp
+            total_responded += resp
+            matched_surveys.append({
+                "title": s_title,
+                "dispatched_count": disp,
+                "respondent_count": resp,
+                "response_rate_pct": round((resp / disp) * 100) if disp > 0 else 0,
+            })
+
         return jsonify({
             "status": "success",
             "organization": {
@@ -4063,6 +4234,23 @@ def b2b_org_analytics():
                 "seat_limit": org_row.get("seat_limit"),
             },
             "department": department,
+            "filters": {
+                "period": period,
+                "keyword": keyword,
+                "survey_track": survey_track,
+            },
+            "governance": {
+                "min_cohort_size": 5,
+                "retention_days": _B2B_SURVEY_RETENTION_DAYS,
+                "admin_role": admin_mem.get("role"),
+                "raw_individual_responses_exposed": False,
+                "gdpr_erasure_and_export_supported": True,
+            },
+            "survey_overview": {
+                "dispatched_count": total_dispatched,
+                "respondent_count": total_responded,
+                "surveys": matched_surveys,
+            },
             "analytics": payload,
         }), 200
     except Exception as e:
