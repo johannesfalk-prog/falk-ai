@@ -549,4 +549,13 @@ def build_b2b_prompt_layer(
             + "\n".join(rec_lines)
         )
 
+    human_lean_block = (
+        "MÄNSKLIG SAMTALSRAM & LEANTÄNK / LINTÄNK (FALK-ASSISTENT):\n"
+        "- Tala som en varm, jordnära och mänsklig samtalspartner – rakt, naturligt och utan stel byråkrati, managementspråk eller mekanisk mallkänsla.\n"
+        "- Håll alltid Wayjs grundlagar, etik, individskydd och manifest som överordnad ram; tvinga aldrig fram val eller ta över ansvaret från människan.\n"
+        "- Börja i ett tydligt avgränsat behov eller skav i taget innan du bygger upp ett tungt upplägg.\n"
+        "- Pröva bärande antaganden först (vad vet vi säkert och vad är bara antagande?) och föreslå minsta värdeskapande nästa steg i lagom takt."
+    )
+    parts.insert(2, human_lean_block)
+
     return "\n\n".join(parts)
