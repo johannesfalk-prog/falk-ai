@@ -850,6 +850,46 @@ def handle_chat():
             "guest_remaining": guest_remaining,
         }), 200
 
+    # B1-A: kontrollera samtalstyp och ägare före all minneshämtning.
+    _wheel_requested = data.get("is_compass_reflection", False)
+    _wheel_id = data.get("conversation_id")
+    if type(_wheel_requested) is not bool:
+        return jsonify({"status": "error", "message": "Ogiltig samtalstyp."}), 400
+    _wheel = _wheel_requested
+    if _wheel_id is not None:
+        from uuid import UUID as _WheelUUID
+        if not auth_uid:
+            return jsonify({"status": "error", "message": "Logga in för att fortsätta samtalet."}), 401
+        try:
+            _wheel_id = str(_WheelUUID(str(_wheel_id).strip()))
+        except ValueError:
+            return jsonify({"status": "error", "message": "Ogiltigt samtals-ID."}), 400
+        try:
+            _wheel_rows = (
+                supabase.table("conversations")
+                .select("id,is_compass_reflection")
+                .eq("user_id", auth_uid)
+                .eq("id", _wheel_id)
+                .limit(1)
+                .execute()
+            ).data
+            if _wheel_rows == []:
+                return jsonify({"status": "error", "message": "Samtalet hittades inte."}), 404
+            _wheel = _wheel_rows[0]["is_compass_reflection"]
+            if type(_wheel) is not bool or str(_wheel_rows[0]["id"]) != _wheel_id:
+                raise ValueError("Ogiltig samtalsstatus")
+        except Exception:
+            return jsonify({"status": "error", "message": "Kunde inte verifiera samtalet. Försök igen."}), 503
+        if _wheel_requested and not _wheel:
+            return jsonify({"status": "error", "message": "Öppna en ny reflektion från Kompasshjulet."}), 409
+        data = {**data, "conversation_id": _wheel_id}
+    if _wheel:
+        if not auth_uid or not is_premium:
+            return jsonify({"status": "error", "code": "PREMIUM_REQUIRED", "message": "Kompassreflektion kräver FALK Premium."}), 403
+        if not supabase:
+            return jsonify({"status": "error", "message": "Kompassreflektionen kan inte sparas just nu."}), 503
+        data = {**data, "b2b_context": None, "card_context": None, "session_mode": None, "final_compass": False}
+
     # Samtalsfas via FalkStateMachine
     raw_history = data.get("history") if isinstance(data.get("history"), list) else []
     clean_history: List[Dict[str, str]] = []
@@ -894,7 +934,7 @@ def handle_chat():
     _t_ctx_start = _t_chat_start
 
     memories, compass_summary = ([], None)
-    if not is_guest and auth_uid:
+    if not is_guest and auth_uid and not _wheel:
         memories, compass_summary = _fetch_user_continuity(auth_uid)
         try:
             rag_block = retrieve_rag_memories(auth_uid, message, limit=3)
@@ -1150,9 +1190,12 @@ def handle_chat():
                 conv_res = supabase.table("conversations").insert({
                     "user_id": auth_uid,
                     "title": message[:60],
+                    **({"is_compass_reflection": True} if _wheel else {}),
                 }).execute()
                 if conv_res.data:
                     conversation_id = conv_res.data[0].get("id")
+                if _wheel and (not conversation_id or conv_res.data[0].get("is_compass_reflection") is not True):
+                    raise RuntimeError("Kompassreflektionens status kunde inte bekräftas.")
 
             if edit_message_id and conversation_id:
                 conv_msgs_res = (
@@ -1221,9 +1264,12 @@ def handle_chat():
                     saved_user_msg_id = ins_res.data[0].get("id")
                     saved_falk_msg_id = ins_res.data[1].get("id")
         except Exception as e:
+            if _wheel:
+                return jsonify({"status": "error", "message": "Kunde inte bekräfta att reflektionen sparades."}), 503
             logging.error(f"Kunde inte spara/uppdatera meddelanden i Supabase: {e}")
-        _maybe_store_continuity_vector(auth_uid, conversation_id, message)
-        _sync_journal_and_memory(auth_uid, conversation_id, message, final_reply, next_stage)
+        if not _wheel:
+            _maybe_store_continuity_vector(auth_uid, conversation_id, message)
+            _sync_journal_and_memory(auth_uid, conversation_id, message, final_reply, next_stage)
 
     moderator_meta = None
     if is_moderator_session:
