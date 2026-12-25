@@ -66,7 +66,7 @@ class ExportPdfRequest(BaseModel):
     session_id: str
     user_id: str
 
-ADMIN_TOKEN = "falk_admin_2026"
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "")
 
 @app.get("/")
 async def serve_canvas():
@@ -94,7 +94,7 @@ async def api_export_pdf(req: ExportPdfRequest):
 
 @app.get("/api/admin/metrics")
 async def api_admin_metrics(token: str = Query(...)):
-    if token != ADMIN_TOKEN:
+    if not ADMIN_TOKEN.strip() or token != ADMIN_TOKEN:
         raise HTTPException(status_code=403, detail="Ogiltig Admin Token.")
     
     stats = {"total_sessions": 0, "total_messages": 0, "safety_interventions": 0, "active_users": 0}
