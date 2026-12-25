@@ -7020,6 +7020,225 @@ def delete_moderator_room(room_code):
 # === END FALK_MODERATOR_ROOMS_AND_META ===
 
 
+
+
+# === FALK LIVE VOICE SESSION ADAPTER ===
+
+def _verify_voice_eligibility(auth_uid: str) -> bool:
+    """
+    Strikt behörighetskontroll för Live Voice.
+    Kräver verifierat 18+, accepterade villkor och integritet.
+    Ingen metadata-fallback. Vid osäkerhet nekas åtkomst.
+    """
+    if not supabase or not auth_uid:
+        return False
+
+    try:
+        result = (
+            supabase.table("user_profiles")
+            .select(
+                "is_adult_confirmed,"
+                "terms_accepted_at,"
+                "privacy_accepted_at"
+            )
+            .eq("id", auth_uid)
+            .limit(1)
+            .execute()
+        )
+
+        rows = result.data or []
+        if len(rows) != 1:
+            return False
+
+        profile = rows[0]
+
+        adult_ok = profile.get("is_adult_confirmed") is True
+        terms_ok = bool(
+            str(profile.get("terms_accepted_at") or "").strip()
+        )
+        privacy_ok = bool(
+            str(profile.get("privacy_accepted_at") or "").strip()
+        )
+
+        return adult_ok and terms_ok and privacy_ok
+
+    except Exception as e:
+        logging.warning(
+            f"Voice-behörighet kunde inte verifieras: {type(e).__name__}"
+        )
+        return False
+
+
+@app.route("/api/voice/session", methods=["POST", "OPTIONS"])
+def create_voice_session():
+    if request.method == "OPTIONS":
+        return "", 200
+
+    auth_uid, _email, is_premium = _resolve_auth_user()
+
+    if not auth_uid:
+        return jsonify({
+            "status": "error",
+            "code": "AUTH_REQUIRED",
+            "message": "Inloggning krävs för FALK Live Voice.",
+        }), 401
+
+    if not is_premium:
+        return jsonify({
+            "status": "error",
+            "code": "PREMIUM_REQUIRED",
+            "message": "FALK Live Voice kräver Premium eller aktiv B2B-licens.",
+        }), 403
+
+    if not _verify_voice_eligibility(auth_uid):
+        return jsonify({
+            "status": "error",
+            "code": "VOICE_ELIGIBILITY_REQUIRED",
+            "message": "Live Voice kräver bekräftad 18+-ålder samt accepterade villkor och integritetspolicy.",
+        }), 403
+
+    if not OPENAI_API_KEY:
+        return jsonify({
+            "status": "error",
+            "code": "VOICE_NOT_CONFIGURED",
+            "message": "Live Voice är inte konfigurerat på servern.",
+        }), 503
+
+    try:
+        data = request.get_json(silent=True) or {}
+        requested_voice = str(data.get("voice") or "sage").strip().lower()
+        realtime_voices = {
+            "alloy", "ash", "ballad", "coral", "echo",
+            "sage", "shimmer", "verse", "marin", "cedar",
+        }
+        realtime_voice = requested_voice if requested_voice in realtime_voices else "sage"
+
+        focus_sliders = _normalize_focus_sliders(
+            data.get("focus")
+        )
+
+        memories, compass_summary = _fetch_user_continuity(auth_uid)
+
+        loop_items, derived_compass = (
+            _build_active_compass_goal_loop(
+                auth_uid,
+                focus_sliders
+            )
+        )
+
+        if loop_items:
+            memories.extend(loop_items)
+
+        if not compass_summary and derived_compass:
+            compass_summary = derived_compass
+
+        system_prompt = build_falk_system_prompt(
+            user_message="",
+            current_stage="TRYGGHET",
+            is_guest=False,
+            focus_sliders=focus_sliders,
+            user_context_memories=memories,
+            compass_summary=compass_summary,
+            response_variant="default",
+            user_id=auth_uid,
+            is_new_session=True,
+        )
+
+        system_prompt += (
+            "\n\n[FALK LIVE VOICE]\n"
+            "Du befinner dig i ett naturligt röstsamtal med användaren. "
+            "Behåll FALKs identitet, värderingar, samtalsfaser och "
+            "trygghetsprinciper. "
+            "Tala naturlig, varm och tydlig svenska. "
+            "Använd kortare muntliga formuleringar än i skrift. "
+            "Bygg vidare på verifierad användarkontext utan att "
+            "upprepa redan kända frågor. "
+            "Respektera användarens autonomi och integritet. "
+            "Hitta aldrig på tidigare samtal eller minnen."
+        )
+
+        import openai
+
+        client = openai.OpenAI(
+            api_key=OPENAI_API_KEY,
+            timeout=25.0,
+        )
+
+        secret = client.realtime.client_secrets.create(
+            expires_after={
+                "anchor": "created_at",
+                "seconds": 600,
+            },
+            session={
+                "type": "realtime",
+                "model": "gpt-realtime",
+                "instructions": system_prompt,
+                "output_modalities": ["audio"],
+                "max_output_tokens": 800,
+                "audio": {
+                    "input": {
+                        "format": {
+                            "type": "audio/pcm",
+                            "rate": 24000,
+                        },
+                        "noise_reduction": {
+                            "type": "far_field",
+                        },
+                        "transcription": {
+                            "model": "whisper-1",
+                            "language": "sv",
+                        },
+                        "turn_detection": {
+                            "type": "server_vad",
+                            "create_response": True,
+                            "interrupt_response": True,
+                        },
+                    },
+                    "output": {
+                        "format": {
+                            "type": "audio/pcm",
+                            "rate": 24000,
+                        },
+                        "voice": realtime_voice,
+                    },
+                },
+            },
+            timeout=20.0,
+        )
+
+        ephemeral_key = getattr(secret, "value", None)
+
+        if not ephemeral_key:
+            logging.error(
+                "GA Realtime-session saknar client_secret."
+            )
+            return jsonify({
+                "status": "error",
+                "code": "VOICE_SESSION_INVALID",
+                "message": "Kunde inte skapa en giltig röstsessionsnyckel.",
+            }), 502
+
+        return jsonify({
+            "status": "success",
+            "client_secret": ephemeral_key,
+            "expires_at": getattr(secret, "expires_at", None),
+            "model": "gpt-realtime",
+        }), 200
+
+    except Exception as e:
+        logging.error(
+            f"FALK GA Realtime-session misslyckades: {type(e).__name__}"
+        )
+        return jsonify({
+            "status": "error",
+            "code": "VOICE_SESSION_FAILED",
+            "message": "Kunde inte starta röstsamtalet just nu.",
+        }), 502
+
+
+# === END FALK LIVE VOICE SESSION ADAPTER ===
+
+
 # === FALK PREMIUM TTS (OPENAI AUDIO SPEECH) ===
 ALLOWED_TTS_VOICES = {
     "onyx",
