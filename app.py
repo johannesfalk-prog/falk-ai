@@ -5652,7 +5652,11 @@ def _ensure_mod_room_dir() -> None:
         for p in _MOD_ROOM_DIR.glob("*.json"):
             try:
                 if now - p.stat().st_mtime > _MOD_ROOM_TTL_SEC:
-                    p.unlink(missing_ok=True)
+                    with _mod_room_lock(p.stem, blocking=False) as acquired:
+                        if not acquired:
+                            continue
+                        if time.time() - p.stat().st_mtime > _MOD_ROOM_TTL_SEC:
+                            p.unlink(missing_ok=True)
             except Exception:
                 pass
     except Exception:
@@ -5661,6 +5665,309 @@ def _ensure_mod_room_dir() -> None:
 
 def _mod_room_file(code: str) -> _ModPath:
     return _MOD_ROOM_DIR / f"{code}.json"
+
+
+def _mod_room_lock(code: str, blocking: bool = True):
+    from contextlib import contextmanager
+    import hashlib
+    import os
+
+    @contextmanager
+    def acquire():
+        _MOD_ROOM_DIR.mkdir(parents=True, exist_ok=True)
+        lock_dir = _MOD_ROOM_DIR / ".locks"
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+
+        digest = hashlib.sha256(code.encode("utf-8")).digest()
+        slot = int.from_bytes(digest[:2], "big") % 256
+        lock_path = lock_dir / f"{slot:03d}.lock"
+
+        fd = os.open(
+            lock_path,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+        )
+
+        try:
+            flags = fcntl.LOCK_EX
+            if not blocking:
+                flags |= fcntl.LOCK_NB
+
+            try:
+                fcntl.flock(fd, flags)
+            except BlockingIOError:
+                if blocking:
+                    raise
+                yield False
+                return
+
+            try:
+                yield True
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    return acquire()
+
+
+def _mod_room_revision(room: dict) -> str:
+    import hashlib
+
+    canonical = _mod_json.dumps(
+        room,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _reserve_mod_room_ai(room: dict, kind: str):
+    """Reserve an AI operation while the caller holds the room lock."""
+    if kind not in {"checkin", "overlap", "message"}:
+        raise ValueError("Invalid moderator AI operation")
+
+    now = time.time()
+    existing = room.get("_ai_operation")
+
+    if isinstance(existing, dict):
+        if float(existing.get("expires_at") or 0) > now:
+            return None
+
+    operation_id = _mod_secrets.token_urlsafe(24)
+
+    room["_ai_operation"] = {
+        "operation_id": operation_id,
+        "kind": kind,
+        "expires_at": now + 180,
+    }
+
+    return operation_id
+
+
+def _release_mod_room_ai(
+    code: str,
+    operation_id: str,
+) -> bool:
+    if not operation_id:
+        return False
+
+    with _mod_room_lock(code):
+        room = _read_mod_room(code)
+
+        if room is None:
+            return False
+
+        operation = room.get("_ai_operation")
+
+        if not isinstance(operation, dict):
+            return False
+
+        if operation.get("operation_id") != operation_id:
+            return False
+
+        room.pop("_ai_operation", None)
+        _write_mod_room(code, room)
+
+        return True
+
+
+def _normalize_mod_room_safety_context(context_type: str = "private") -> str:
+    """Normalisera kontexten for delad modereringssakerhet."""
+    raw = str(context_type or "couple").strip().lower()
+
+    return "team" if any(
+        key in raw
+        for key in ("team", "org", "b2b", "work", "ledn")
+    ) else "couple"
+
+
+def _assess_mod_room_safety(
+    content: str,
+    context_type: str = "private",
+) -> dict:
+    try:
+        from safety_guardrails import evaluate_relational_moderation_safety
+
+        decision = evaluate_relational_moderation_safety(
+            content,
+            context_type=_normalize_mod_room_safety_context(context_type),
+        )
+
+        if (
+            not isinstance(decision, dict)
+            or type(decision.get("block_shared_moderation")) is not bool
+        ):
+            raise ValueError("Invalid safety decision")
+
+    except Exception:
+        raise RuntimeError(
+            "Moderator safety assessment unavailable"
+        ) from None
+
+    return {
+        "block_shared_moderation": decision["block_shared_moderation"],
+    }
+
+
+def _apply_mod_room_safety_pause(room: dict) -> bool:
+    """Apply a safety pause to room data while the caller holds the room lock."""
+    changed = room.get("moderation_paused") is not True
+
+    room["moderation_paused"] = True
+
+    if "_ai_operation" in room:
+        room.pop("_ai_operation")
+        changed = True
+
+    checkins = room.get("private_checkins")
+
+    if isinstance(checkins, dict):
+        for key in ("part_1_text", "part_2_text"):
+            if key in checkins and checkins[key] != "":
+                checkins[key] = ""
+                changed = True
+
+    return changed
+
+
+def _persist_mod_room_safety_pause(
+    code: str,
+    expected_host_token: str,
+    safety_decision: dict,
+) -> str:
+    if (
+        not isinstance(safety_decision, dict)
+        or safety_decision.get("block_shared_moderation") is not True
+    ):
+        return "clear"
+
+    if not expected_host_token:
+        return "conflict"
+
+    with _mod_room_lock(code):
+        current = _read_mod_room(code)
+
+        if current is None:
+            return "missing"
+
+        if current.get("host_token") != expected_host_token:
+            return "conflict"
+
+        was_paused = current.get("moderation_paused") is True
+
+        if _apply_mod_room_safety_pause(current):
+            _write_mod_room(code, current)
+
+        return "already_paused" if was_paused else "paused"
+
+
+def _mod_room_ai_failure_response(code: str, room_data: dict):
+    with _mod_room_lock(code):
+        current = _read_mod_room(code)
+
+        if current is None:
+            return jsonify({
+                "status": "error",
+                "code": "ROOM_NOT_FOUND",
+                "message": "Rummet hittades inte eller har löpt ut.",
+            }), 404
+
+        if (
+            not current.get("host_token")
+            or any(
+                current.get(field) != room_data.get(field)
+                for field in ("host_token", "room_code", "created_at")
+            )
+        ):
+            return jsonify({
+                "status": "error",
+                "code": "AI_OPERATION_CONFLICT",
+                "message": "Samtalet har förändrats under FALK:s bearbetning.",
+            }), 409
+
+        if current.get("moderation_paused") is True:
+            return jsonify({
+                "status": "error",
+                "code": "MODERATION_PAUSED",
+                "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+            }), 409
+
+        return jsonify({
+            "status": "error",
+            "code": "AI_PROCESSING_UNAVAILABLE",
+            "message": "FALK kunde inte slutföra bearbetningen. Uppdatera samtalets status innan du försöker igen.",
+        }), 503
+
+
+def _complete_mod_room_ai(
+    code: str,
+    operation_id: str,
+    expected_revision: str,
+    room_data: dict,
+) -> str:
+    if not operation_id:
+        return "conflict"
+
+    with _mod_room_lock(code):
+        current = _read_mod_room(code)
+
+        if current is None:
+            return "missing"
+
+        if not current.get("host_token"):
+            return "conflict"
+
+        for field in ("host_token", "room_code", "created_at"):
+            if current.get(field) != room_data.get(field):
+                return "conflict"
+
+        if current.get("moderation_paused") is True:
+            return "paused"
+
+        operation = current.get("_ai_operation")
+
+        if not isinstance(operation, dict):
+            return "conflict"
+
+        if operation.get("operation_id") != operation_id:
+            return "conflict"
+
+        if float(operation.get("expires_at") or 0) <= time.time():
+            return "expired"
+
+
+        if _mod_room_revision(current) != expected_revision:
+            return "conflict"
+
+        completed = dict(room_data)
+        completed.pop("_ai_operation", None)
+        completed["room_version"] = current.get("room_version", 0)
+
+        _write_mod_room(code, completed)
+        room_data["room_version"] = completed["room_version"]
+        return "committed"
+
+
+def _commit_mod_room_revision(
+    code: str,
+    expected_revision: str,
+    room_data: dict,
+) -> str:
+    with _mod_room_lock(code):
+        current = _read_mod_room(code)
+
+        if current is None:
+            return "missing"
+
+        if _mod_room_revision(current) != expected_revision:
+            return "conflict"
+
+        room_data["room_version"] = current.get("room_version", 0)
+        _write_mod_room(code, room_data)
+        return "committed"
 
 
 def _read_mod_room(code: str):
@@ -5682,20 +5989,61 @@ def _read_mod_room(code: str):
 
 
 def _write_mod_room(code: str, room_data: dict) -> None:
+    import os
+    import tempfile
+
     _ensure_mod_room_dir()
     fp = _mod_room_file(code)
-    with fp.open("w", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        _mod_json.dump(room_data, f, ensure_ascii=False)
-        f.flush()
-        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    temp_path = None
 
+    # Anropare ska halla befintligt rumslas.
+    next_version = int(room_data.get("room_version", 0)) + 1
+    persisted_room = dict(room_data)
+    persisted_room["room_version"] = next_version
 
-def _delete_mod_room(code: str) -> None:
     try:
-        _mod_room_file(code).unlink(missing_ok=True)
-    except Exception:
-        pass
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=fp.parent,
+            prefix=".mod_room_",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temp_path = f.name
+            _mod_json.dump(persisted_room, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(temp_path, fp)
+        temp_path = None
+        room_data["room_version"] = next_version
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+
+
+def _delete_mod_room(code: str) -> bool:
+    # Anropare ska halla befintligt rumslas.
+    fp = _mod_room_file(code)
+
+    try:
+        fp.unlink(missing_ok=True)
+    except OSError:
+        return False
+
+    # Endast verifierad franvaro raknas som lyckad radering.
+    try:
+        fp.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+    return False
 
 
 def _verify_premium_host_from_request():
@@ -5763,10 +6111,12 @@ def _serialize_mod_room_public(room: dict, viewer_role: str = "") -> dict:
     active_speaker = p2_name if active_role == "part_2" else p1_name
     return {
         "room_code": room.get("room_code"),
+        "room_version": int(room.get("room_version", 0)),
         "context": room.get("context", "private"),
         "part_1_name": p1_name,
         "part_2_name": p2_name,
         "guest_joined": bool(room.get("guest_joined")),
+        "moderation_paused": room.get("moderation_paused") is True,
         "active_turn_role": active_role,
         "active_turn_speaker": active_speaker,
         "last_speaker_role": room.get("last_speaker_role") or "",
@@ -5777,6 +6127,14 @@ def _serialize_mod_room_public(room: dict, viewer_role: str = "") -> dict:
             "synthesized": bool(checkins.get("synthesized")),
         },
         "messages": room.get("messages") or [],
+        # Endast den egna deltagarens mottagningsidentiteter.
+        "received_message_ids": [
+            key.split(":", 1)[1]
+            for key in (room.get("_message_receipts") or {})
+            if isinstance(key, str)
+            and viewer_role in {"part_1", "part_2"}
+            and key.startswith(f"{viewer_role}:")
+        ],
         "moderator_meta": room.get("moderator_meta") or _default_moderator_meta(),
         "speaker_counts": room.get("speaker_counts") or {"part_1": 0, "part_2": 0},
         "expires_at": int((room.get("created_at") or time.time()) + _MOD_ROOM_TTL_SEC),
@@ -5791,6 +6149,9 @@ def _run_moderator_room_falk_turn(
     current_role: str = "",
     overlap_event: dict = None,
 ):
+    if room.get("moderation_paused") is True:
+        raise RuntimeError("Shared moderation is paused")
+
     convo = []
     for m in (room.get("messages") or [])[-24:]:
         role = m.get("role")
@@ -5824,15 +6185,29 @@ def _run_moderator_room_falk_turn(
         else "Syntetisera parternas enskilda incheckning."
     )
     latest_user_msg = convo[-1]["content"] if convo and convo[-1]["role"] == "user" else default_prompt_msg
-    rel_context_raw = str(room.get("context") or "couple").strip().lower()
-    rel_context_type = "team" if any(k in rel_context_raw for k in ("team", "org", "b2b", "work", "ledn")) else "couple"
-    try:
-        from safety_guardrails import evaluate_relational_moderation_safety as _eval_rel_safety
-    except Exception:
-        _eval_rel_safety = None
+    rel_context_type = _normalize_mod_room_safety_context(room.get("context"))
+    from safety_guardrails import evaluate_relational_moderation_safety as _eval_rel_safety
+    if not callable(_eval_rel_safety):
+        raise RuntimeError("Moderator safety assessment unavailable")
+
     if callable(_eval_rel_safety):
         rel_eval = _eval_rel_safety(latest_user_msg, context_type=rel_context_type)
+
+        if (
+            not isinstance(rel_eval, dict)
+            or type(rel_eval.get("block_shared_moderation")) is not bool
+        ):
+            raise RuntimeError("Moderator safety assessment unavailable")
         if isinstance(rel_eval, dict) and rel_eval.get("block_shared_moderation"):
+            pause_result = _persist_mod_room_safety_pause(
+                room.get("room_code"),
+                room.get("host_token"),
+                rel_eval,
+            )
+
+            if pause_result not in {"paused", "already_paused"}:
+                raise RuntimeError("Moderator safety pause could not be persisted")
+
             pause_msg = (
                 "Samtalet pausas i gemensamt modereringsläge på grund av signaler om hot, tvång eller otrygghet. "
                 "Fortsätt inte gemensam förhandling här – sök stöd hos professionell hjälp eller stödlinje (t.ex. 112 vid akut fara)."
@@ -5847,7 +6222,6 @@ def _run_moderator_room_falk_turn(
             })
             room["moderator_meta"] = {
                 "moderation_paused": True,
-                "relational_safety": rel_eval,
                 "next_speaker": None,
             }
             return
@@ -5909,8 +6283,7 @@ def _run_moderator_room_falk_turn(
         "content": clean_reply,
         "ts": int(time.time() * 1000),
     })
-    if 'rel_eval' in locals() and isinstance(rel_eval, dict):
-        meta["relational_safety"] = rel_eval
+
     room["moderator_meta"] = meta
 
 
@@ -5933,37 +6306,38 @@ def create_moderator_room():
     room_code = ""
     for _ in range(12):
         candidate = "".join(_mod_secrets.choice(_MOD_CODE_ALPHABET) for _ in range(6))
-        if not _mod_room_file(candidate).exists():
+        with _mod_room_lock(candidate):
+            if _mod_room_file(candidate).exists():
+                continue
             room_code = candidate
+            host_token = _mod_secrets.token_urlsafe(24)
+            room_data = {
+                "room_code": room_code,
+                "created_at": time.time(),
+                "context": context,
+                "part_1_name": part_1_name,
+                "part_2_name": part_2_name,
+                "host_token": host_token,
+                "guest_token": "",
+                "guest_joined": False,
+                "private_checkins": {
+                    "part_1_text": "",
+                    "part_2_text": "",
+                    "part_1_done": False,
+                    "part_2_done": False,
+                    "synthesized": False,
+                },
+                "active_turn_role": "part_1",
+                "last_speaker_role": "",
+                "overlap_event": None,
+                "messages": [],
+                "moderator_meta": _default_moderator_meta(),
+                "speaker_counts": {"part_1": 0, "part_2": 0},
+            }
+            _write_mod_room(room_code, room_data)
             break
     if not room_code:
         return jsonify({"status": "error", "message": "Kunde inte generera rumskod."}), 500
-
-    host_token = _mod_secrets.token_urlsafe(24)
-    room_data = {
-        "room_code": room_code,
-        "created_at": time.time(),
-        "context": context,
-        "part_1_name": part_1_name,
-        "part_2_name": part_2_name,
-        "host_token": host_token,
-        "guest_token": "",
-        "guest_joined": False,
-        "private_checkins": {
-            "part_1_text": "",
-            "part_2_text": "",
-            "part_1_done": False,
-            "part_2_done": False,
-            "synthesized": False,
-        },
-        "active_turn_role": "part_1",
-        "last_speaker_role": "",
-        "overlap_event": None,
-        "messages": [],
-        "moderator_meta": _default_moderator_meta(),
-        "speaker_counts": {"part_1": 0, "part_2": 0},
-    }
-    _write_mod_room(room_code, room_data)
     return jsonify({
         "status": "success",
         "participant_token": host_token,
@@ -5975,85 +6349,201 @@ def create_moderator_room():
 @app.route("/api/moderator/room/<room_code>", methods=["GET"])
 def get_moderator_room(room_code):
     code = _sanitize_room_code(room_code)
-    room = _read_mod_room(code)
-    if not room:
-        return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
+    with _mod_room_lock(code):
+        room = _read_mod_room(code)
+        if not room:
+            # Tillfalliga lasfel far inte ogiltigforklara en session.
+            try:
+                _mod_room_file(code).lstat()
+            except FileNotFoundError:
+                return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
+            except OSError:
+                pass
 
-    token = str(request.headers.get("X-Moderator-Token") or request.args.get("token") or "").strip()
-    viewer_role = ""
-    if token and token == room.get("host_token"):
-        viewer_role = "part_1"
-    elif token and token == room.get("guest_token"):
-        viewer_role = "part_2"
+            return jsonify({
+                "status": "error",
+                "code": "ROOM_STATE_UNAVAILABLE",
+                "message": "Samtalsrummet är tillfälligt otillgängligt.",
+            }), 503
 
-    return jsonify({
-        "status": "success",
-        "room": _serialize_mod_room_public(room, viewer_role=viewer_role),
-    }), 200
+        token = str(request.headers.get("X-Moderator-Token") or request.args.get("token") or "").strip()
+        viewer_role = ""
+        if token and token == room.get("host_token"):
+            viewer_role = "part_1"
+        elif token and token == room.get("guest_token"):
+            viewer_role = "part_2"
+        else:
+            return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Ogiltig deltagarnyckel."}), 403
+
+        return jsonify({
+            "status": "success",
+            "room": _serialize_mod_room_public(room, viewer_role=viewer_role),
+        }), 200
 
 
 @app.route("/api/moderator/room/<room_code>/join", methods=["POST"])
 def join_moderator_room(room_code):
     code = _sanitize_room_code(room_code)
-    room = _read_mod_room(code)
-    if not room:
-        return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
+    with _mod_room_lock(code):
+        room = _read_mod_room(code)
+        if not room:
+            return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
 
-    payload = request.get_json(silent=True) or {}
-    guest_name = str(payload.get("guest_name") or room.get("part_2_name") or "Part 2").strip()[:40] or "Part 2"
-    existing_token = str(payload.get("participant_token") or "").strip()
+        payload = request.get_json(silent=True) or {}
+        guest_name = str(payload.get("guest_name") or room.get("part_2_name") or "Part 2").strip()[:40] or "Part 2"
+        existing_token = str(payload.get("participant_token") or "").strip()
 
-    if existing_token and existing_token == room.get("guest_token"):
+        if existing_token and existing_token == room.get("guest_token"):
+            room["part_2_name"] = guest_name
+            _write_mod_room(code, room)
+            return jsonify({
+                "status": "success",
+                "participant_token": existing_token,
+                "role": "part_2",
+                "room": _serialize_mod_room_public(room, viewer_role="part_2"),
+            }), 200
+
+        if room.get("guest_token"):
+            return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Gästplatsen är redan upptagen. Giltig deltagarnyckel krävs för återanslutning."}), 403
+
+        guest_token = _mod_secrets.token_urlsafe(24)
+        room["guest_token"] = guest_token
+        room["guest_joined"] = True
         room["part_2_name"] = guest_name
         _write_mod_room(code, room)
+
         return jsonify({
             "status": "success",
-            "participant_token": existing_token,
+            "participant_token": guest_token,
             "role": "part_2",
             "room": _serialize_mod_room_public(room, viewer_role="part_2"),
         }), 200
-
-    guest_token = _mod_secrets.token_urlsafe(24)
-    room["guest_token"] = guest_token
-    room["guest_joined"] = True
-    room["part_2_name"] = guest_name
-    _write_mod_room(code, room)
-
-    return jsonify({
-        "status": "success",
-        "participant_token": guest_token,
-        "role": "part_2",
-        "room": _serialize_mod_room_public(room, viewer_role="part_2"),
-    }), 200
 
 
 @app.route("/api/moderator/room/<room_code>/checkin", methods=["POST"])
 def submit_moderator_room_checkin(room_code):
     code = _sanitize_room_code(room_code)
-    room = _read_mod_room(code)
-    if not room:
-        return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
+    from copy import deepcopy
 
-    payload = request.get_json(silent=True) or {}
-    token = str(payload.get("participant_token") or request.headers.get("X-Moderator-Token") or "").strip()
-    private_text = str(payload.get("private_text") or "").strip()[:2000]
-    force_synthesize = bool(payload.get("force_synthesize"))
+    with _mod_room_lock(code):
+        room = _read_mod_room(code)
+        if not room:
+            return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
 
-    role = ""
-    if token and token == room.get("host_token"):
-        role = "part_1"
-    elif token and token == room.get("guest_token"):
-        role = "part_2"
-    else:
-        return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Ogiltig deltagarnyckel."}), 403
+        payload = request.get_json(silent=True) or {}
+        token = str(payload.get("participant_token") or request.headers.get("X-Moderator-Token") or "").strip()
+        private_text = str(payload.get("private_text") or "").strip()[:2000]
+        force_synthesize = bool(payload.get("force_synthesize"))
 
-    checkins = room.setdefault("private_checkins", {})
-    if private_text:
-        checkins[f"{role}_text"] = private_text
-        checkins[f"{role}_done"] = True
+        role = ""
+        if token and token == room.get("host_token"):
+            role = "part_1"
+        elif token and token == room.get("guest_token"):
+            role = "part_2"
+        else:
+            return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Ogiltig deltagarnyckel."}), 403
 
-    both_ready = bool(checkins.get("part_1_done")) and bool(checkins.get("part_2_done"))
-    if (both_ready or (force_synthesize and role == "part_1")) and not checkins.get("synthesized"):
+        if room.get("moderation_paused") is True:
+            return jsonify({
+                "status": "error",
+                "code": "MODERATION_PAUSED",
+                "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 409
+
+        if private_text:
+            try:
+                safety_decision = _assess_mod_room_safety(
+                    private_text,
+                    context_type=room.get("context") or "private",
+                )
+            except RuntimeError:
+                return jsonify({
+                    "status": "error",
+                    "code": "SAFETY_ASSESSMENT_UNAVAILABLE",
+                    "message": "Trygghetskontrollen är tillfälligt otillgänglig. Ditt privata underlag har inte sparats.",
+                }), 503
+
+            if safety_decision["block_shared_moderation"]:
+                _apply_mod_room_safety_pause(room)
+                _write_mod_room(code, room)
+
+                return jsonify({
+                    "status": "error",
+                    "code": "MODERATION_PAUSED",
+                    "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+                    "room": _serialize_mod_room_public(room, viewer_role=role),
+                }), 409
+
+        checkins = room.setdefault("private_checkins", {})
+        if private_text and checkins.get("synthesized"):
+            return jsonify({
+                "status": "error",
+                "code": "CHECKIN_ALREADY_SYNTHESIZED",
+                "message": "Den privata incheckningen ar avslutad. Ny privat text har inte sparats.",
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 409
+
+        if private_text:
+            checkins[f"{role}_text"] = private_text
+            checkins[f"{role}_done"] = True
+
+        both_ready = bool(checkins.get("part_1_done")) and bool(checkins.get("part_2_done"))
+
+        if not (
+            (both_ready or (force_synthesize and role == "part_1"))
+            and not checkins.get("synthesized")
+        ):
+            _write_mod_room(code, room)
+            return jsonify({
+                "status": "success",
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 200
+
+        try:
+            for checkin_key in ("part_1_text", "part_2_text"):
+                stored_text = str(checkins.get(checkin_key) or "").strip()
+
+                if not stored_text:
+                    continue
+
+                safety_decision = _assess_mod_room_safety(
+                    stored_text,
+                    context_type=room.get("context") or "private",
+                )
+
+                if safety_decision["block_shared_moderation"]:
+                    _apply_mod_room_safety_pause(room)
+                    _write_mod_room(code, room)
+
+                    return jsonify({
+                        "status": "error",
+                        "code": "MODERATION_PAUSED",
+                        "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+                        "room": _serialize_mod_room_public(room, viewer_role=role),
+                    }), 409
+
+        except RuntimeError:
+            return jsonify({
+                "status": "error",
+                "code": "SAFETY_ASSESSMENT_UNAVAILABLE",
+                "message": "Trygghetskontrollen är tillfälligt otillgänglig. Syntesen har inte genomförts.",
+            }), 503
+
+        operation_id = _reserve_mod_room_ai(room, "checkin")
+
+        if not operation_id:
+            _write_mod_room(code, room)
+            return jsonify({
+                "status": "error",
+                "code": "AI_OPERATION_BUSY",
+                "message": "Underlaget har sparats. FALK bearbetar redan samtalet.",
+            }), 409
+
+        _write_mod_room(code, room)
+        expected_revision = _mod_room_revision(room)
+
+    try:
         p1_raw = str(checkins.get("part_1_text") or "(Ej inskickad)").strip()
         p2_raw = str(checkins.get("part_2_text") or "(Ej inskickad)").strip()
         synth_instruction = (
@@ -6062,170 +6552,471 @@ def submit_moderator_room_checkin(room_code):
             f"- {room.get('part_2_name', 'Part 2')} delade enskilt: {p2_raw}\n\n"
             "Översätt nu bådas utsagor till underliggande mänskliga behov och gemensam riktning utan att citera eller avslöja anklagelser, och öppna det gemensamma samtalet."
         )
-        # Rådata raderas omedelbart efter syntes
-        checkins["part_1_text"] = ""
-        checkins["part_2_text"] = ""
-        checkins["synthesized"] = True
 
-        # Temporär syntes-prompt som inte sparas som synligt råmeddelande
-        temp_room = dict(room)
+        temp_room = deepcopy(room)
         temp_room["messages"] = list(room.get("messages") or []) + [{
             "role": "part_1",
             "speaker_name": "System (Enskild incheckning)",
             "content": synth_instruction,
         }]
-        _run_moderator_room_falk_turn(temp_room, is_checkin_synthesis=True, final_compass=False)
-        room["messages"] = [m for m in temp_room["messages"] if m.get("speaker_name") != "System (Enskild incheckning)"]
-        room["moderator_meta"] = temp_room.get("moderator_meta") or room["moderator_meta"]
 
-    _write_mod_room(code, room)
-    return jsonify({
-        "status": "success",
-        "room": _serialize_mod_room_public(room, viewer_role=role),
-    }), 200
+        try:
+            _run_moderator_room_falk_turn(
+                temp_room,
+                is_checkin_synthesis=True,
+                final_compass=False,
+            )
+        except Exception:
+            return _mod_room_ai_failure_response(code, room)
+
+        room["messages"] = [
+            m for m in temp_room["messages"]
+            if m.get("speaker_name") != "System (Enskild incheckning)"
+        ]
+
+        room["moderator_meta"] = (
+            temp_room.get("moderator_meta") or room["moderator_meta"]
+        )
+
+        if not temp_room.get("moderation_paused"):
+            checkins["part_1_text"] = ""
+            checkins["part_2_text"] = ""
+            checkins["synthesized"] = True
+
+        result = _complete_mod_room_ai(
+            code,
+            operation_id,
+            expected_revision,
+            room,
+        )
+
+        if result == "missing":
+            return jsonify({
+                "status": "error",
+                "code": "ROOM_NOT_FOUND",
+                "message": "Rummet hittades inte eller har löpt ut.",
+            }), 404
+
+        if result == "paused":
+            return jsonify({
+                "status": "error",
+                "code": "MODERATION_PAUSED",
+                "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+            }), 409
+
+        if result != "committed":
+            return jsonify({
+                "status": "error",
+                "code": "AI_OPERATION_CONFLICT",
+                "message": "Samtalet har förändrats. Underlaget är sparat om rummet fortfarande finns.",
+            }), 409
+
+        return jsonify({
+            "status": "success",
+            "room": _serialize_mod_room_public(room, viewer_role=role),
+        }), 200
+
+    finally:
+        _release_mod_room_ai(code, operation_id)
 
 
 @app.route("/api/moderator/room/<room_code>/overlap", methods=["POST"])
 def resolve_moderator_room_overlap(room_code):
     code = _sanitize_room_code(room_code)
-    room = _read_mod_room(code)
-    if not room:
-        return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
+    with _mod_room_lock(code):
+        room = _read_mod_room(code)
+        if not room:
+            return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
 
-    payload = request.get_json(silent=True) or {}
-    token = str(payload.get("participant_token") or request.headers.get("X-Moderator-Token") or "").strip()
-    announce_falk = payload.get("announce_falk", True)
+        payload = request.get_json(silent=True) or {}
+        token = str(payload.get("participant_token") or request.headers.get("X-Moderator-Token") or "").strip()
+        announce_falk = payload.get("announce_falk", True)
 
-    role = ""
-    if token and token == room.get("host_token"):
-        role = "part_1"
-    elif token and token == room.get("guest_token"):
-        role = "part_2"
-    else:
-        return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Ogiltig deltagarnyckel."}), 403
+        role = ""
+        if token and token == room.get("host_token"):
+            role = "part_1"
+        elif token and token == room.get("guest_token"):
+            role = "part_2"
+        else:
+            return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Ogiltig deltagarnyckel."}), 403
 
-    now_ms = int(time.time() * 1000)
-    existing_ov = room.get("overlap_event")
-    if isinstance(existing_ov, dict) and (now_ms - int(existing_ov.get("ts") or 0)) < 3500:
+        if room.get("moderation_paused") is True:
+            return jsonify({
+                "status": "error",
+                "code": "MODERATION_PAUSED",
+                "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 409
+
+        now_ms = int(time.time() * 1000)
+        existing_ov = room.get("overlap_event")
+        if isinstance(existing_ov, dict) and (now_ms - int(existing_ov.get("ts") or 0)) < 3500:
+            return jsonify({
+                "status": "success",
+                "overlap_event": existing_ov,
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 200
+
+        operation_id = None
+
+        if announce_falk:
+            operation_id = _reserve_mod_room_ai(room, "overlap")
+
+            if not operation_id:
+                return jsonify({
+                    "status": "error",
+                    "code": "AI_OPERATION_BUSY",
+                    "message": "FALK bearbetar redan samtalet.",
+                }), 409
+
+        overlap_event = _draw_room_overlap_winner(room)
+        room["overlap_event"] = overlap_event
+        room["active_turn_role"] = overlap_event["selected_role"]
+
+        if not announce_falk:
+            meta = room.get("moderator_meta") or _default_moderator_meta()
+            meta["next_speaker"] = overlap_event["selected_speaker"]
+            meta["overlap_event"] = overlap_event
+            room["moderator_meta"] = meta
+            _write_mod_room(code, room)
+
+            return jsonify({
+                "status": "success",
+                "overlap_event": overlap_event,
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 200
+
+        _write_mod_room(code, room)
+        expected_revision = _mod_room_revision(room)
+
+    try:
+        if announce_falk:
+            try:
+                _run_moderator_room_falk_turn(
+                    room,
+                    is_checkin_synthesis=False,
+                    final_compass=False,
+                    current_role="",
+                    overlap_event=overlap_event,
+                )
+            except Exception:
+                return _mod_room_ai_failure_response(code, room)
+
+        result = _complete_mod_room_ai(
+            code,
+            operation_id,
+            expected_revision,
+            room,
+        )
+
+        if result == "missing":
+            return jsonify({
+                "status": "error",
+                "code": "ROOM_NOT_FOUND",
+                "message": "Rummet hittades inte eller har löpt ut.",
+            }), 404
+
+        if result == "paused":
+            return jsonify({
+                "status": "error",
+                "code": "MODERATION_PAUSED",
+                "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+            }), 409
+
+        if result != "committed":
+            return jsonify({
+                "status": "error",
+                "code": "AI_OPERATION_CONFLICT",
+                "message": "Samtalet har förändrats under FALK:s bearbetning.",
+            }), 409
+
         return jsonify({
             "status": "success",
-            "overlap_event": existing_ov,
+            "overlap_event": overlap_event,
             "room": _serialize_mod_room_public(room, viewer_role=role),
         }), 200
 
-    overlap_event = _draw_room_overlap_winner(room)
-    room["overlap_event"] = overlap_event
-    room["active_turn_role"] = overlap_event["selected_role"]
-
-    if announce_falk:
-        _run_moderator_room_falk_turn(
-            room,
-            is_checkin_synthesis=False,
-            final_compass=False,
-            current_role="",
-            overlap_event=overlap_event,
-        )
-    else:
-        meta = room.get("moderator_meta") or _default_moderator_meta()
-        meta["next_speaker"] = overlap_event["selected_speaker"]
-        meta["overlap_event"] = overlap_event
-        room["moderator_meta"] = meta
-
-    _write_mod_room(code, room)
-    return jsonify({
-        "status": "success",
-        "overlap_event": overlap_event,
-        "room": _serialize_mod_room_public(room, viewer_role=role),
-    }), 200
+    finally:
+        _release_mod_room_ai(code, operation_id)
 
 
 @app.route("/api/moderator/room/<room_code>/message", methods=["POST"])
 def post_moderator_room_message(room_code):
     code = _sanitize_room_code(room_code)
-    room = _read_mod_room(code)
-    if not room:
-        return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
+    with _mod_room_lock(code):
+        room = _read_mod_room(code)
+        if not room:
+            return jsonify({"status": "error", "code": "ROOM_NOT_FOUND", "message": "Rummet hittades inte eller har löpt ut."}), 404
 
-    payload = request.get_json(silent=True) or {}
-    token = str(payload.get("participant_token") or request.headers.get("X-Moderator-Token") or "").strip()
-    content = str(payload.get("content") or "").strip()[:3000]
-    request_falk = payload.get("request_falk", True)
-    final_compass = bool(payload.get("final_compass"))
-    overlap_detected = bool(payload.get("overlap_detected"))
+        payload = request.get_json(silent=True) or {}
+        token = str(payload.get("participant_token") or request.headers.get("X-Moderator-Token") or "").strip()
+        content = str(payload.get("content") or "").strip()[:3000]
+        request_falk = payload.get("request_falk", True)
+        final_compass = bool(payload.get("final_compass"))
+        overlap_detected = bool(payload.get("overlap_detected"))
 
-    role = ""
-    if token and token == room.get("host_token"):
-        role = "part_1"
-    elif token and token == room.get("guest_token"):
-        role = "part_2"
-    else:
-        return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Ogiltig deltagarnyckel."}), 403
-
-    now_ms = int(time.time() * 1000)
-    msgs = room.get("messages") or []
-    prev_msg = msgs[-1] if msgs else None
-    rapid_collision = (
-        isinstance(prev_msg, dict)
-        and prev_msg.get("role") in {"part_1", "part_2"}
-        and prev_msg.get("role") != role
-        and (now_ms - int(prev_msg.get("ts") or 0)) <= 4500
-    )
-
-    if content:
-        speaker_name = room.get("part_1_name", "Part 1") if role == "part_1" else room.get("part_2_name", "Part 2")
-        room["messages"].append({
-            "id": _mod_secrets.token_hex(6),
-            "role": role,
-            "speaker_name": speaker_name,
-            "content": content,
-            "ts": now_ms,
-        })
-        counts = room.setdefault("speaker_counts", {"part_1": 0, "part_2": 0})
-        counts[role] = int(counts.get(role) or 0) + 1
-        room["last_speaker_role"] = role
-
-    active_overlap = None
-    if overlap_detected or rapid_collision:
-        existing_ov = room.get("overlap_event")
-        if isinstance(existing_ov, dict) and (now_ms - int(existing_ov.get("ts") or 0)) < 3500:
-            active_overlap = existing_ov
+        role = ""
+        if token and token == room.get("host_token"):
+            role = "part_1"
+        elif token and token == room.get("guest_token"):
+            role = "part_2"
         else:
-            active_overlap = _draw_room_overlap_winner(room)
-        room["overlap_event"] = active_overlap
-        room["active_turn_role"] = active_overlap["selected_role"]
-    elif role in {"part_1", "part_2"}:
-        room["overlap_event"] = None
-        room["active_turn_role"] = _resolve_room_next_role(room, role)
+            return jsonify({"status": "error", "code": "UNAUTHORIZED_PARTICIPANT", "message": "Ogiltig deltagarnyckel."}), 403
 
-    if request_falk or final_compass or active_overlap is not None:
-        _run_moderator_room_falk_turn(
-            room,
-            is_checkin_synthesis=False,
-            final_compass=final_compass,
-            current_role=role,
-            overlap_event=active_overlap,
+        if room.get("moderation_paused") is True:
+            return jsonify({
+                "status": "error",
+                "code": "MODERATION_PAUSED",
+                "message": "Den gemensamma medlingen ar pausad av trygghetsskal.",
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 409
+
+        # Frivillig klientidentitet for bakatkompatibel idempotens.
+        client_message_id = payload.get("client_message_id")
+
+        if client_message_id is not None:
+            if (
+                not isinstance(client_message_id, str)
+                or len(client_message_id) != 36
+                or re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                    client_message_id,
+                ) is None
+            ):
+                return jsonify({
+                    "status": "error",
+                    "code": "INVALID_CLIENT_MESSAGE_ID",
+                    "message": "Ogiltig meddelandeidentitet.",
+                }), 400
+
+        # Sessionsbundet dubblettskydd under befintligt rumslas.
+        receipt_key = None
+        request_fingerprint = None
+
+        if client_message_id is not None:
+            import hashlib
+            import json
+
+            receipt_key = f"{role}:{client_message_id}"
+
+            request_fingerprint = hashlib.sha256(
+                json.dumps(
+                    {
+                        "content": content,
+                        "request_falk": request_falk,
+                        "final_compass": final_compass,
+                        "overlap_detected": overlap_detected,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+
+            receipts = room.get("_message_receipts") or {}
+            existing_receipt = receipts.get(receipt_key)
+
+            if existing_receipt is not None:
+                if existing_receipt.get("fingerprint") != request_fingerprint:
+                    return jsonify({
+                        "status": "error",
+                        "code": "MESSAGE_ID_CONFLICT",
+                        "message": "Meddelandeidentiteten har redan anvants for ett annat underlag.",
+                    }), 409
+
+                return jsonify({
+                    "status": "success",
+                    "delivery_status": "received",
+                    "client_message_id": client_message_id,
+                    "duplicate": True,
+                    "room": _serialize_mod_room_public(room, viewer_role=role),
+                }), 200
+
+            # Bevara samtliga kvittenser under rummets livstid.
+            if len(receipts) >= 1000:
+                return jsonify({
+                    "status": "error",
+                    "code": "MESSAGE_RECEIPT_LIMIT_REACHED",
+                    "message": "Samtalsrummet har natt sin meddelandegrans.",
+                }), 409
+
+        if content:
+            try:
+                safety_decision = _assess_mod_room_safety(
+                    content,
+                    context_type=room.get("context") or "private",
+                )
+            except RuntimeError:
+                return jsonify({
+                    "status": "error",
+                    "code": "SAFETY_ASSESSMENT_UNAVAILABLE",
+                    "message": "Trygghetskontrollen är tillfälligt otillgänglig. Meddelandet har inte sparats.",
+                }), 503
+
+            if safety_decision["block_shared_moderation"]:
+                _apply_mod_room_safety_pause(room)
+                _write_mod_room(code, room)
+
+                return jsonify({
+                    "status": "error",
+                    "code": "MODERATION_PAUSED",
+                    "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+                    "room": _serialize_mod_room_public(room, viewer_role=role),
+                }), 409
+
+        now_ms = int(time.time() * 1000)
+        msgs = room.get("messages") or []
+        prev_msg = msgs[-1] if msgs else None
+        rapid_collision = (
+            isinstance(prev_msg, dict)
+            and prev_msg.get("role") in {"part_1", "part_2"}
+            and prev_msg.get("role") != role
+            and (now_ms - int(prev_msg.get("ts") or 0)) <= 4500
         )
 
-    _write_mod_room(code, room)
-    return jsonify({
-        "status": "success",
-        "room": _serialize_mod_room_public(room, viewer_role=role),
-    }), 200
+        if content:
+            speaker_name = room.get("part_1_name", "Part 1") if role == "part_1" else room.get("part_2_name", "Part 2")
+            room["messages"].append({
+                "id": _mod_secrets.token_hex(6),
+                "role": role,
+                "speaker_name": speaker_name,
+                "content": content,
+                "ts": now_ms,
+            })
+            counts = room.setdefault("speaker_counts", {"part_1": 0, "part_2": 0})
+            counts[role] = int(counts.get(role) or 0) + 1
+            room["last_speaker_role"] = role
+
+        active_overlap = None
+        if overlap_detected or rapid_collision:
+            existing_ov = room.get("overlap_event")
+            if isinstance(existing_ov, dict) and (now_ms - int(existing_ov.get("ts") or 0)) < 3500:
+                active_overlap = existing_ov
+            else:
+                active_overlap = _draw_room_overlap_winner(room)
+            room["overlap_event"] = active_overlap
+            room["active_turn_role"] = active_overlap["selected_role"]
+        elif role in {"part_1", "part_2"}:
+            room["overlap_event"] = None
+            room["active_turn_role"] = _resolve_room_next_role(room, role)
+
+        needs_ai = (
+            request_falk
+            or final_compass
+            or active_overlap is not None
+        )
+
+        # Mottagning och samtalsandring sparas atomart tillsammans.
+        if receipt_key is not None:
+            room.setdefault("_message_receipts", {})[receipt_key] = {
+                "fingerprint": request_fingerprint,
+            }
+
+        if not needs_ai:
+            _write_mod_room(code, room)
+            return jsonify({
+                "status": "success",
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 200
+
+        operation_id = _reserve_mod_room_ai(room, "message")
+
+        if not operation_id:
+            _write_mod_room(code, room)
+            return jsonify({
+                "status": "error",
+                "code": "AI_OPERATION_BUSY",
+                "message": "Samtalet har uppdaterats. FALK bearbetar redan samtalet.",
+                "room": _serialize_mod_room_public(room, viewer_role=role),
+            }), 409
+
+        _write_mod_room(code, room)
+        expected_revision = _mod_room_revision(room)
+
+    try:
+        if request_falk or final_compass or active_overlap is not None:
+            try:
+                _run_moderator_room_falk_turn(
+                    room,
+                    is_checkin_synthesis=False,
+                    final_compass=final_compass,
+                    current_role=role,
+                    overlap_event=active_overlap,
+                )
+            except Exception:
+                return _mod_room_ai_failure_response(code, room)
+
+        result = _complete_mod_room_ai(
+            code,
+            operation_id,
+            expected_revision,
+            room,
+        )
+
+        if result == "missing":
+            return jsonify({
+                "status": "error",
+                "code": "ROOM_NOT_FOUND",
+                "message": "Rummet hittades inte eller har löpt ut.",
+            }), 404
+
+        if result == "paused":
+            return jsonify({
+                "status": "error",
+                "code": "MODERATION_PAUSED",
+                "message": "Den gemensamma medlingen är pausad av trygghetsskäl.",
+            }), 409
+
+        if result != "committed":
+            return jsonify({
+                "status": "error",
+                "code": "AI_OPERATION_CONFLICT",
+                "message": "Samtalet har förändrats under FALK:s bearbetning.",
+            }), 409
+
+        return jsonify({
+            "status": "success",
+            "room": _serialize_mod_room_public(room, viewer_role=role),
+        }), 200
+
+    finally:
+        _release_mod_room_ai(code, operation_id)
 
 
 @app.route("/api/moderator/room/<room_code>", methods=["DELETE"])
 def delete_moderator_room(room_code):
     code = _sanitize_room_code(room_code)
-    room = _read_mod_room(code)
-    if not room:
+    with _mod_room_lock(code):
+        room = _read_mod_room(code)
+        if not room:
+            # En misslyckad lasning bevisar inte att filen saknas.
+            try:
+                _mod_room_file(code).lstat()
+            except FileNotFoundError:
+                return jsonify({"status": "success", "deleted": True}), 200
+            except OSError:
+                pass
+
+            return jsonify({
+                "status": "error",
+                "code": "ROOM_DELETION_UNVERIFIED",
+                "deleted": False,
+                "message": "Samtalsrummets radering kunde inte verifieras.",
+            }), 503
+
+        token = str(request.headers.get("X-Moderator-Token") or request.args.get("token") or "").strip()
+        if not token or token not in {room.get("host_token"), room.get("guest_token")}:
+            return jsonify({"status": "error", "message": "Behörighet saknas."}), 403
+
+        if not _delete_mod_room(code):
+            return jsonify({
+                "status": "error",
+                "code": "ROOM_DELETION_UNVERIFIED",
+                "deleted": False,
+                "message": "Samtalsrummets radering kunde inte verifieras.",
+            }), 503
+
         return jsonify({"status": "success", "deleted": True}), 200
-
-    token = str(request.headers.get("X-Moderator-Token") or request.args.get("token") or "").strip()
-    if token not in {room.get("host_token"), room.get("guest_token")}:
-        return jsonify({"status": "error", "message": "Behörighet saknas."}), 403
-
-    _delete_mod_room(code)
-    return jsonify({"status": "success", "deleted": True}), 200
 # === END FALK_MODERATOR_ROOMS_AND_META ===
 
 
