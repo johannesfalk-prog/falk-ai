@@ -265,7 +265,7 @@ def validate_response_against_gates(
         )
 
         response = openai_client.chat.completions.create(
-            model="gpt-4o-mini",
+            reasoning_effort="none", model="gpt-6-luna",
             response_format={"type": "json_object"},
             messages=[{"role": "system", "content": formatted_prompt}],
             temperature=0.0,

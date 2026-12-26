@@ -1,0 +1,26 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Verified FALK identifiers: app.py"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ["^app\\.py$"]
+regexes = ["^age_verified_18_plus$"]
+
+[[allowlists]]
+description = "Verified FALK identifiers: b2b_extensions.py"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ["^b2b_extensions\\.py$"]
+regexes = ["^b2b_self_leadership$", "^b2b_sustainable_energy$", "^b2b_direction_culture$"]
+
+[[allowlists]]
+description = "Verified FALK identifiers: prompt_builder.py"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ["^prompt_builder\\.py$"]
+regexes = ["^3_kanslomassig_troskel$"]

@@ -101,7 +101,7 @@ def generate_chapter_meta(user_message, current_summary=""):
         usr_msg = f"Meddelande: {user_message}\nTidigare sammanfattning: {current_summary}"
         
         res = client.chat.completions.create(
-            model='gpt-4o-mini',
+            reasoning_effort="none", model='gpt-6-luna',
             messages=[
                 {'role': 'system', 'content': sys_msg},
                 {'role': 'user', 'content': usr_msg}
@@ -234,7 +234,7 @@ def extract_and_save_memory(user_id, user_message):
             "Sätt has_memory till true om meddelandet innehåller viktiga värderingar, Nordstjärna, rädsla, mål eller insikter."
         )
         res = client.chat.completions.create(
-            model='gpt-4o-mini',
+            reasoning_effort="none", model='gpt-6-luna',
             messages=[{'role': 'system', 'content': prompt}],
             max_tokens=150,
             temperature=0.2
@@ -580,7 +580,7 @@ def dialogue_turn():
                     llm_messages.append({'role': 'user', 'content': user_message})
 
                 comp = client.chat.completions.create(
-                    model='gpt-4o-mini',
+                    reasoning_effort="none", model='gpt-6-luna',
                     messages=llm_messages,
                     max_tokens=500,
                     temperature=0.7

@@ -1,0 +1,11 @@
+flask
+flask-cors
+gunicorn
+supabase
+openai
+requests
+python-dotenv
+stripe
+PyJWT
+httpx[http2]
+pywebpush
