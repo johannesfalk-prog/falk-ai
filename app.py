@@ -7183,12 +7183,6 @@ def create_voice_session():
             "message": "FALK Live Voice kräver Premium eller aktiv B2B-licens.",
         }), 403
 
-    if not _verify_voice_eligibility(auth_uid):
-        return jsonify({
-            "status": "error",
-            "code": "VOICE_ELIGIBILITY_REQUIRED",
-            "message": "Live Voice kräver bekräftad 18+-ålder samt accepterade villkor och integritetspolicy.",
-        }), 403
 
     if not OPENAI_API_KEY:
         return jsonify({
