@@ -7176,12 +7176,9 @@ def create_voice_session():
 
     try:
         data = request.get_json(silent=True) or {}
-        requested_voice = str(data.get("voice") or "sage").strip().lower()
-        realtime_voices = {
-            "alloy", "ash", "ballad", "coral", "echo",
-            "sage", "shimmer", "verse", "marin", "cedar",
-        }
-        realtime_voice = requested_voice if requested_voice in realtime_voices else "sage"
+        from realtime_audio import LIVE_VOICE_MODEL, normalize_voice
+
+        realtime_voice = normalize_voice(data.get("voice"))
 
         focus_sliders = _normalize_focus_sliders(
             data.get("focus")
@@ -7241,7 +7238,7 @@ def create_voice_session():
             },
             session={
                 "type": "realtime",
-                "model": "gpt-realtime",
+                "model": LIVE_VOICE_MODEL,
                 "instructions": system_prompt,
                 "output_modalities": ["audio"],
                 "max_output_tokens": 800,
@@ -7292,7 +7289,7 @@ def create_voice_session():
             "status": "success",
             "client_secret": ephemeral_key,
             "expires_at": getattr(secret, "expires_at", None),
-            "model": "gpt-realtime",
+            "model": LIVE_VOICE_MODEL,
         }), 200
 
     except Exception as e:
@@ -7310,23 +7307,18 @@ def create_voice_session():
 
 
 # === FALK PREMIUM TTS (OPENAI AUDIO SPEECH) ===
-ALLOWED_TTS_VOICES = {
-    "onyx",
-    "sage",
-    "ash",
-    "nova",
-    "echo",
-    "shimmer",
-    "fable",
-    "alloy",
-    "coral",
-}
+from realtime_audio import (
+    ALLOWED_VOICES as ALLOWED_TTS_VOICES,
+    generate_read_aloud,
+    normalize_voice,
+    normalize_speed,
+)
 
 
 @app.route("/api/tts", methods=["POST"])
 def generate_tts_audio():
     """
-    Genererar röstljud (MP3) via OpenAI TTS för autentiserade Premium- och B2B-användare.
+    Genererar röstljud (WAV) via OpenAI Realtime för autentiserade Premium- och B2B-användare.
     Ingen ljuddata eller text lagras i databas (GDPR-kompatibel direktström).
     """
     uid, _email, is_premium = _resolve_auth_user()
@@ -7349,34 +7341,21 @@ def generate_tts_audio():
     # Hårt teckentak per anrop för kostnads- och latensskydd
     clean_text = clean_text[:1500]
 
-    voice = str(data.get("voice") or "onyx").strip().lower()
-    if voice not in ALLOWED_TTS_VOICES:
-        voice = "onyx"
+    voice = normalize_voice(data.get("voice"))
+    speed = normalize_speed(data.get("speed", 0.98))
 
     try:
-        speed = float(data.get("speed", 0.98))
-    except (TypeError, ValueError):
-        speed = 0.98
-    speed = max(0.85, min(1.15, speed))
-
-    try:
-        import openai
-        tts_client = openai.OpenAI(api_key=OPENAI_API_KEY, timeout=25.0)
-        speech_resp = tts_client.audio.speech.create(
-            model="tts-1",
+        audio_bytes = generate_read_aloud(
+            api_key=OPENAI_API_KEY,
+            text=clean_text,
             voice=voice,
-            input=clean_text,
             speed=speed,
-            response_format="mp3",
         )
-        audio_bytes = getattr(speech_resp, "content", None)
-        if audio_bytes is None:
-            audio_bytes = speech_resp.read()
 
         return Response(
             audio_bytes,
             status=200,
-            mimetype="audio/mpeg",
+            mimetype="audio/wav",
             headers={"Cache-Control": "no-store"},
         )
     except Exception as e:
