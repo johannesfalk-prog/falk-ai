@@ -162,7 +162,7 @@ async def dialogue_turn(req: DialogueTurnRequest, bg_tasks: BackgroundTasks):
         gpt_messages.append({"role": m["role"], "content": m["content"]})
 
     draft_response = openai_client.chat.completions.create(
-        model="gpt-4o", messages=gpt_messages, temperature=0.3
+        reasoning_effort="none", model="gpt-6-luna", messages=gpt_messages, temperature=0.3
     ).choices[0].message.content
 
     passed, final_response, eval_res = evaluate_falk_response(
@@ -175,7 +175,7 @@ async def dialogue_turn(req: DialogueTurnRequest, bg_tasks: BackgroundTasks):
         rewrite_prompt = f"{system_prompt}\n\nDITT FÖRRA UTKAST UNDERKÄNDES.\nFeedback: {eval_res.get('feedback')}\nSkriv om svaret."
         gpt_messages[0] = {"role": "system", "content": rewrite_prompt}
         final_response = openai_client.chat.completions.create(
-            model="gpt-4o", messages=gpt_messages, temperature=0.2
+            reasoning_effort="none", model="gpt-6-luna", messages=gpt_messages, temperature=0.2
         ).choices[0].message.content
 
     bg_tasks.add_task(update_session_stage, req.session_id, target_stage, turn_count)

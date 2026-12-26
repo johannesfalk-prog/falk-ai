@@ -66,7 +66,7 @@ if SUPABASE_URL and SUPABASE_KEY:
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-FALK_PRIMARY_MODEL = os.getenv("FALK_PRIMARY_MODEL", "gpt-4.1").strip() or "gpt-4.1"
+FALK_PRIMARY_MODEL = os.getenv("FALK_PRIMARY_MODEL", "gpt-6-luna").strip() or "gpt-6-luna"
 FALK_GROQ_MODEL = os.getenv("FALK_GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
 
 state_machine = FalkStateMachine()
@@ -224,7 +224,7 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
         try:
             import openai
             client = openai.OpenAI(api_key=OPENAI_API_KEY)
-            openai_models = list(dict.fromkeys([FALK_PRIMARY_MODEL, "gpt-4o", "gpt-4o-mini"]))
+            openai_models = list(dict.fromkeys([FALK_PRIMARY_MODEL, "gpt-6-luna"]))
             for model_name in openai_models:
                 remaining = deadline - time.monotonic()
                 if remaining < 5.0:
@@ -232,7 +232,7 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
                 per_call_timeout = min(10.0, max(3.5, remaining - 3.5))
                 try:
                     res = client.chat.completions.create(
-                        model=model_name,
+                        reasoning_effort=("none" if model_name.startswith("gpt-6") else None), model=model_name,
                         messages=full_messages,
                         temperature=0.65,
                         max_tokens=max_tokens,
