@@ -7096,9 +7096,8 @@ def delete_moderator_room(room_code):
 
 def _verify_voice_eligibility(auth_uid: str) -> bool:
     """
-    Strikt behörighetskontroll för Live Voice.
-    Kräver verifierat 18+, accepterade villkor och integritet.
-    Ingen metadata-fallback. Vid osäkerhet nekas åtkomst.
+    Återanvänder befintliga kontogodkännanden för Live Voice.
+    Ingen separat bekräftelse eller registrering krävs.
     """
     if not supabase or not auth_uid:
         return False
@@ -7115,28 +7114,52 @@ def _verify_voice_eligibility(auth_uid: str) -> bool:
             .limit(1)
             .execute()
         )
-
         rows = result.data or []
-        if len(rows) != 1:
-            return False
 
-        profile = rows[0]
+        if len(rows) == 1:
+            profile = rows[0]
+            adult_ok = profile.get("is_adult_confirmed") is True
+            terms_ok = bool(
+                str(profile.get("terms_accepted_at") or "").strip()
+            )
+            privacy_ok = bool(
+                str(profile.get("privacy_accepted_at") or "").strip()
+            )
 
-        adult_ok = profile.get("is_adult_confirmed") is True
-        terms_ok = bool(
-            str(profile.get("terms_accepted_at") or "").strip()
-        )
-        privacy_ok = bool(
-            str(profile.get("privacy_accepted_at") or "").strip()
-        )
-
-        return adult_ok and terms_ok and privacy_ok
+            if adult_ok and terms_ok and privacy_ok:
+                return True
 
     except Exception as e:
         logging.warning(
-            f"Voice-behörighet kunde inte verifieras: {type(e).__name__}"
+            f"Voice-profil kunde inte verifieras: {type(e).__name__}"
         )
-        return False
+
+    if SUPABASE_SERVICE_ROLE_KEY:
+        try:
+            user_resp = supabase.auth.admin.get_user_by_id(auth_uid)
+            user_obj = getattr(user_resp, "user", None)
+            meta = getattr(user_obj, "user_metadata", None) or {}
+
+            adult_ok = (
+                meta.get("is_adult_confirmed") is True
+                or meta.get("age_verified_18_plus") is True
+            )
+            terms_ok = (
+                meta.get("terms_accepted") is True
+                or bool(str(meta.get("terms_accepted_at") or "").strip())
+            )
+            privacy_ok = bool(
+                str(meta.get("privacy_accepted_at") or "").strip()
+            )
+
+            return adult_ok and terms_ok and privacy_ok
+
+        except Exception as e:
+            logging.warning(
+                f"Voice-metadata kunde inte verifieras: {type(e).__name__}"
+            )
+
+    return False
 
 
 @app.route("/api/voice/session", methods=["POST", "OPTIONS"])
