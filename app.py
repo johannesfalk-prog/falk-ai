@@ -5500,11 +5500,49 @@ def _parse_utc_timestamp(raw_val: Any) -> Optional[datetime]:
 def _reminder_push_worker_loop() -> None:
     lock_fd = None
     if _falk_fcntl is not None:
+        import os
+        import stat
+
+        lock_fd = None
+        raw_lock_fd = None
+
         try:
-            lock_fd = open("/tmp/falk_push_worker.lock", "w")
+            raw_lock_fd = os.open(
+                '/tmp/falk_push_worker.lock',
+                os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600
+            )
+
+            lock_info = os.fstat(raw_lock_fd)
+
+            if not stat.S_ISREG(lock_info.st_mode):
+                raise PermissionError("Invalid reminder lock file")
+
+            if lock_info.st_uid != os.geteuid():
+                raise PermissionError("Invalid reminder lock owner")
+
+            if lock_info.st_nlink != 1:
+                raise PermissionError("Invalid reminder lock link count")
+
+            if stat.S_IMODE(lock_info.st_mode) != 0o600:
+                os.fchmod(raw_lock_fd, 0o600)
+
+            if stat.S_IMODE(os.fstat(raw_lock_fd).st_mode) != 0o600:
+                raise PermissionError("Unsafe reminder lock permissions")
+
+            lock_fd = os.fdopen(raw_lock_fd, 'w')
+            raw_lock_fd = None
+
             _falk_fcntl.flock(lock_fd.fileno(), _falk_fcntl.LOCK_EX | _falk_fcntl.LOCK_NB)
+
+            if 'w'.startswith("w"):
+                lock_fd.truncate(0)
+
         except Exception:
-            # En annan Gunicorn-worker håller redan låset
+            if lock_fd is not None:
+                lock_fd.close()
+            if raw_lock_fd is not None:
+                os.close(raw_lock_fd)
             return
 
     while True:
@@ -5645,8 +5683,38 @@ def _sanitize_room_code(code: str) -> str:
     return cleaned[:8]
 
 
+def _ensure_private_mod_directory(directory) -> None:
+    import os
+    import stat
+
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    fd = os.open(
+        directory,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        info = os.fstat(fd)
+
+        if not stat.S_ISDIR(info.st_mode):
+            raise PermissionError("Invalid moderator directory")
+
+        if info.st_uid != os.geteuid():
+            raise PermissionError("Invalid moderator directory owner")
+
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+
+        verified = os.fstat(fd)
+
+        if stat.S_IMODE(verified.st_mode) != 0o700:
+            raise PermissionError("Unsafe moderator directory permissions")
+    finally:
+        os.close(fd)
+
+
 def _ensure_mod_room_dir() -> None:
-    _MOD_ROOM_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_private_mod_directory(_MOD_ROOM_DIR)
     now = time.time()
     try:
         for p in _MOD_ROOM_DIR.glob("*.json"):
@@ -5658,9 +5726,11 @@ def _ensure_mod_room_dir() -> None:
                         if time.time() - p.stat().st_mtime > _MOD_ROOM_TTL_SEC:
                             p.unlink(missing_ok=True)
             except Exception:
-                pass
+                import logging
+                logging.getLogger("falk.moderator").warning("FALK_MOD_TTL_CLEANUP_FAILED")
     except Exception:
-        pass
+        import logging
+        logging.getLogger("falk.moderator").warning("FALK_MOD_TTL_SCAN_FAILED")
 
 
 def _mod_room_file(code: str) -> _ModPath:
@@ -5674,9 +5744,9 @@ def _mod_room_lock(code: str, blocking: bool = True):
 
     @contextmanager
     def acquire():
-        _MOD_ROOM_DIR.mkdir(parents=True, exist_ok=True)
+        _ensure_private_mod_directory(_MOD_ROOM_DIR)
         lock_dir = _MOD_ROOM_DIR / ".locks"
-        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        _ensure_private_mod_directory(lock_dir)
 
         digest = hashlib.sha256(code.encode("utf-8")).digest()
         slot = int.from_bytes(digest[:2], "big") % 256
