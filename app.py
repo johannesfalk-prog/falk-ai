@@ -235,7 +235,7 @@ def _call_llm(system_prompt: str, messages_payload: List[Dict[str, str]], max_to
                         reasoning_effort=("none" if model_name.startswith("gpt-6") else None), model=model_name,
                         messages=full_messages,
                         temperature=0.65,
-                        max_tokens=max_tokens,
+                        max_completion_tokens=max_tokens,
                         timeout=per_call_timeout,
                     )
                     content = (res.choices[0].message.content or "").strip()
@@ -7239,6 +7239,24 @@ def create_voice_session():
             "upprepa redan kända frågor. "
             "Respektera användarens autonomi och integritet. "
             "Hitta aldrig på tidigare samtal eller minnen."
+            "\n\n[FALK LIVE VOICE - AVSLUTSPROTOKOLL]\n"
+            "Identifiera naturligt när användaren vill avsluta den aktuella "
+            "livesessionen, exempelvis genom hej då eller tack för idag. "
+            "Skilj detta från samtal om att avsluta något annat. "
+            "Vid avslutsavsikt, anropa falk_session_end med action=request. "
+            "Invänta funktionens resultat innan du ställer avslutsfrågan. "
+            "Fråga sedan: Vill du att jag avslutar vår livesession? "
+            "Invänta ett nytt uttryckligt svar från användaren. "
+            "Vid ett tydligt ja på just denna fråga, anropa funktionen "
+            "med action=confirm. "
+            "Vid nej, ändrad avsikt eller nytt samtalsämne, anropa "
+            "funktionen med action=cancel och fortsätt samtalet. "
+            "Vid otydligt svar, be om förtydligande. "
+            "Tystnad är aldrig ett godkännande. "
+            "Bekräfta aldrig avslut på användarens vägnar. "
+            "Efter godkänt confirm-resultat, säg en kort varm avskedsfras "
+            "utan följdfrågor. "
+            "Om funktionen avvisar avslutet ska sessionen fortsätta. "
         )
 
         import openai
@@ -7258,6 +7276,33 @@ def create_voice_session():
                 "model": LIVE_VOICE_MODEL,
                 "instructions": system_prompt,
                 "output_modalities": ["audio"],
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "falk_session_end",
+                        "description": (
+                            "Hantera avslutsavsikt, uttrycklig "
+                            "bekräftelse eller återkallat avslut "
+                            "av aktuell livesession."
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": [
+                                        "request",
+                                        "confirm",
+                                        "cancel"
+                                    ]
+                                }
+                            },
+                            "required": ["action"],
+                            "additionalProperties": False
+                        }
+                    }
+                ],
+                "tool_choice": "auto",
                 "max_output_tokens": 800,
                 "audio": {
                     "input": {
