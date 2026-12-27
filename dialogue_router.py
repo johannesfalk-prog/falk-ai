@@ -106,7 +106,7 @@ def generate_chapter_meta(user_message, current_summary=""):
                 {'role': 'system', 'content': sys_msg},
                 {'role': 'user', 'content': usr_msg}
             ],
-            max_tokens=150,
+            max_completion_tokens=150,
             temperature=0.5
         )
         content = res.choices[0].message.content.strip()
@@ -236,7 +236,7 @@ def extract_and_save_memory(user_id, user_message):
         res = client.chat.completions.create(
             reasoning_effort="none", model='gpt-6-luna',
             messages=[{'role': 'system', 'content': prompt}],
-            max_tokens=150,
+            max_completion_tokens=150,
             temperature=0.2
         )
         content = res.choices[0].message.content.strip()
@@ -582,7 +582,7 @@ def dialogue_turn():
                 comp = client.chat.completions.create(
                     reasoning_effort="none", model='gpt-6-luna',
                     messages=llm_messages,
-                    max_tokens=500,
+                    max_completion_tokens=500,
                     temperature=0.7
                 )
                 raw_reply = comp.choices[0].message.content
